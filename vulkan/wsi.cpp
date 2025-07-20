@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -66,6 +66,8 @@ WSI::WSI()
 void WSI::set_hdr_metadata(const VkHdrMetadataEXT &hdr)
 {
 	hdr_metadata = hdr;
+	valid_hdr_metadata = true;
+
 	if (swapchain && swapchain_surface_format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
 	    device->get_device_features().supports_hdr_metadata)
 	{
@@ -223,6 +225,10 @@ bool WSI::init_surface_swapchain_dxgi(unsigned width, unsigned height)
 		format = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
 		break;
 
+	case BackbufferFormat::scRGB:
+		format = { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT };
+		break;
+
 	default:
 		return false;
 	}
@@ -244,14 +250,11 @@ bool WSI::init_surface_swapchain_dxgi(unsigned width, unsigned height)
 	const uint32_t queue_present_support = 1u << context->get_queue_info().family_indices[QUEUE_INDEX_GRAPHICS];
 	device->set_swapchain_queue_family_support(queue_present_support);
 
-	swapchain_images.clear();
-	for (unsigned i = 0; i < num_images; i++)
-		swapchain_images.push_back(dxgi->get_vulkan_image(i));
-
+	swapchain_images = { dxgi->get_vulkan_image() };
 	device->init_swapchain(swapchain_images, swapchain_width, swapchain_height,
 	                       swapchain_surface_format.format,
 	                       swapchain_current_prerotate,
-	                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+	                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
 	platform->event_swapchain_destroyed();
 	platform->event_swapchain_created(device.get(), swapchain, swapchain_width, swapchain_height,
@@ -360,7 +363,13 @@ bool WSI::init_context_from_platform(unsigned num_thread_indices, const Context:
 
 	if (!new_context->init_instance(
 			instance_ext.data(), instance_ext.size(),
-			CONTEXT_CREATION_ENABLE_ADVANCED_WSI_BIT | video_context_flags))
+			CONTEXT_CREATION_ENABLE_ADVANCED_WSI_BIT |
+			CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
+			CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT |
+#ifdef GRANITE_VULKAN_SYSTEM_HANDLES
+			CONTEXT_CREATION_ENABLE_PIPELINE_BINARY_BIT |
+#endif
+			video_context_flags))
 	{
 		LOGE("Failed to create Vulkan instance.\n");
 		return false;
@@ -371,7 +380,13 @@ bool WSI::init_context_from_platform(unsigned num_thread_indices, const Context:
 	bool ret = new_context->init_device(
 			VK_NULL_HANDLE, tmp_surface,
 			device_ext.data(), device_ext.size(),
-			CONTEXT_CREATION_ENABLE_ADVANCED_WSI_BIT | video_context_flags);
+			CONTEXT_CREATION_ENABLE_ADVANCED_WSI_BIT |
+			CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
+			CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT |
+#ifdef GRANITE_VULKAN_SYSTEM_HANDLES
+			CONTEXT_CREATION_ENABLE_PIPELINE_BINARY_BIT |
+#endif
+			video_context_flags);
 
 	if (tmp_surface)
 		platform->destroy_surface(new_context->get_instance(), tmp_surface);
@@ -399,16 +414,31 @@ void WSI::reinit_surface_and_swapchain(VkSurfaceKHR new_surface)
 	update_framebuffer(swapchain_width, swapchain_height);
 }
 
-void WSI::nonblock_delete_swapchains()
+VkResult WSI::wait_for_present(uint64_t id, uint64_t timeout)
 {
-	if (swapchain != VK_NULL_HANDLE && device->get_device_features().present_wait_features.presentWait)
-	{
-		// If we can help it, don't try to destroy swapchains until we know the new swapchain has presented at least one frame on screen.
-		if (table->vkWaitForPresentKHR(context->get_device(), swapchain, 1, 0) != VK_SUCCESS)
-			return;
-	}
+	if (!swapchain)
+		return VK_SUCCESS;
 
-	Util::SmallVector<DeferredDeletion> keep;
+	if (supports_present_wait2 && device->get_device_features().present_wait2_features.presentWait2)
+	{
+		VkPresentWait2InfoKHR wait_info = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR };
+		wait_info.presentId = id;
+		wait_info.timeout = timeout;
+		return table->vkWaitForPresent2KHR(context->get_device(), swapchain, &wait_info);
+	}
+	else if (device->get_device_features().present_wait_features.presentWait)
+		return table->vkWaitForPresentKHR(context->get_device(), swapchain, id, timeout);
+	else
+		return VK_NOT_READY;
+}
+
+void WSI::nonblock_delete_swapchain_resources()
+{
+	// If we can help it, don't try to destroy swapchains until we know the new swapchain has presented at least one frame on screen.
+	if (swapchain != VK_NULL_HANDLE && wait_for_present(1, 0) != VK_SUCCESS)
+		return;
+
+	Util::SmallVector<DeferredDeletionSwapchain> keep;
 	size_t pending = deferred_swapchains.size();
 	for (auto &swap : deferred_swapchains)
 	{
@@ -430,6 +460,11 @@ void WSI::nonblock_delete_swapchains()
 	}
 
 	deferred_swapchains = std::move(keep);
+
+	auto itr = std::remove_if(deferred_semaphore.begin(), deferred_semaphore.end(), [](DeferredDeletionSemaphore &sem) {
+		return !sem.fence || sem.fence->wait_timeout(0);
+	});
+	deferred_semaphore.erase(itr, deferred_semaphore.end());
 }
 
 void WSI::drain_swapchain(bool in_tear_down)
@@ -458,18 +493,14 @@ void WSI::drain_swapchain(bool in_tear_down)
 			}
 
 			deferred_swapchains.clear();
+			deferred_semaphore.clear();
 		}
 	}
-	else if (swapchain != VK_NULL_HANDLE && device->get_device_features().present_wait_features.presentWait && present_last_id)
+	else if (swapchain != VK_NULL_HANDLE)
 	{
-		table->vkWaitForPresentKHR(context->get_device(), swapchain, present_last_id, UINT64_MAX);
-		// If the last present was not successful,
-		// it's not clear that the present ID will be signalled, so wait idle as a fallback.
-		if (present_id != present_last_id)
-			device->wait_idle();
-	}
-	else
+		wait_for_present(present_last_id);
 		device->wait_idle();
+	}
 }
 
 void WSI::tear_down_swapchain()
@@ -485,8 +516,9 @@ void WSI::tear_down_swapchain()
 	table->vkDestroySwapchainKHR(context->get_device(), swapchain, nullptr);
 	swapchain = VK_NULL_HANDLE;
 	has_acquired_swapchain_index = false;
-	present_id = 0;
+	next_present_id = 1;
 	present_last_id = 0;
+	device->set_present_id(VK_NULL_HANDLE, 0);
 }
 
 void WSI::deinit_surface_and_swapchain()
@@ -548,9 +580,65 @@ Semaphore WSI::consume_external_release_semaphore()
 
 void WSI::wait_swapchain_latency()
 {
-	unsigned effective_latency = low_latency_mode_enable ? 0 : present_frame_latency;
+	unsigned effective_latency = low_latency_mode_enable_present ? 0 : present_frame_latency;
 
-	if (device->get_device_features().present_wait_features.presentWait &&
+	if (device->get_device_features().supports_low_latency2_nv && swapchain && low_latency_mode_enable_gpu_submit)
+	{
+		if (!low_latency_semaphore)
+			low_latency_semaphore = device->request_semaphore(VK_SEMAPHORE_TYPE_TIMELINE);
+
+		auto wait_ts = device->write_calibrated_timestamp();
+		VkLatencySleepInfoNV sleep_info = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV };
+		sleep_info.signalSemaphore = low_latency_semaphore->get_semaphore();
+		sleep_info.value = ++low_latency_semaphore_value;
+		if (device->get_device_table().vkLatencySleepNV(device->get_device(), swapchain, &sleep_info) == VK_SUCCESS)
+			low_latency_semaphore->wait_timeline(low_latency_semaphore_value);
+		else
+			LOGE("Failed to call vkLatencySleepNV.\n");
+		device->register_time_interval("WSI", std::move(wait_ts), device->write_calibrated_timestamp(), "low_latency_sleep");
+
+		VkSetLatencyMarkerInfoNV latency_marker_info = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+		latency_marker_info.marker = VK_LATENCY_MARKER_INPUT_SAMPLE_NV;
+		latency_marker_info.presentID = next_present_id;
+		device->get_device_table().vkSetLatencyMarkerNV(device->get_device(), swapchain, &latency_marker_info);
+
+		latency_marker_info.marker = VK_LATENCY_MARKER_SIMULATION_START_NV;
+		device->get_device_table().vkSetLatencyMarkerNV(device->get_device(), swapchain, &latency_marker_info);
+
+		// Avoid conflicting wait cycles when doing reflex style latency limiting.
+		effective_latency = std::max<uint32_t>(effective_latency, 2);
+	}
+	else if (device->get_device_features().anti_lag_features.antiLag)
+	{
+		auto wait_ts = device->write_calibrated_timestamp();
+
+		VkAntiLagDataAMD anti_lag = { VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD };
+		VkAntiLagPresentationInfoAMD present_info = { VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD };
+		anti_lag.pPresentationInfo = &present_info;
+		present_info.stage = VK_ANTI_LAG_STAGE_INPUT_AMD;
+		present_info.frameIndex = ++low_latency_semaphore_value;
+		anti_lag.mode = low_latency_mode_enable_gpu_submit ? VK_ANTI_LAG_MODE_ON_AMD : VK_ANTI_LAG_MODE_OFF_AMD;
+		device->get_device_table().vkAntiLagUpdateAMD(device->get_device(), &anti_lag);
+		low_latency_anti_lag_present_valid = low_latency_mode_enable_gpu_submit;
+		device->register_time_interval("WSI", std::move(wait_ts), device->write_calibrated_timestamp(),
+		                               "low_latency_sleep");
+
+		// Avoid conflicting wait cycles when doing reflex style latency limiting.
+		effective_latency = std::max<uint32_t>(effective_latency, 2);
+	}
+
+	// If we're using duped frames, make sure we're waiting for the previous "real" frame,
+	// instead of a duped one.
+	// E.g. when doing frame dupes:
+	// 0,      1,    2,   3,    4,   5 ...
+	// real, dup, real, dup, real, dup ...
+	// With present frame latency of 1 (default), after presenting 2
+	// we will wait for 0 to be done rather than 1.
+	// Similarly, after presenting 3 we'll still wait for 0 to be done, so we can get on submitting work
+	// for the next real frame, 4 before the GPU drains of work.
+	effective_latency += last_duplicated_frames;
+
+	if ((device->get_device_features().present_wait_features.presentWait || supports_present_wait2) &&
 	    present_last_id > effective_latency &&
 	    current_present_mode == PresentMode::SyncToVBlank)
 	{
@@ -563,10 +651,11 @@ void WSI::wait_swapchain_latency()
 		auto begin_wait = Util::get_current_time_nsecs();
 #endif
 		auto wait_ts = device->write_calibrated_timestamp();
-		VkResult wait_result = table->vkWaitForPresentKHR(context->get_device(), swapchain, target, UINT64_MAX);
+		auto wait_result = wait_for_present(target);
+
 		device->register_time_interval("WSI", std::move(wait_ts),
 		                               device->write_calibrated_timestamp(), "wait_frame_latency");
-		if (wait_result != VK_SUCCESS)
+		if (wait_result < 0)
 			LOGE("vkWaitForPresentKHR failed, vr %d.\n", wait_result);
 #ifdef VULKAN_WSI_TIMING_DEBUG
 		auto end_wait = Util::get_current_time_nsecs();
@@ -575,9 +664,74 @@ void WSI::wait_swapchain_latency()
 	}
 }
 
-void WSI::set_low_latency_mode(bool enable)
+void WSI::emit_end_of_frame_markers()
 {
-	low_latency_mode_enable = enable;
+	if (device->get_device_features().supports_low_latency2_nv && swapchain &&
+	    low_latency_mode_enable_gpu_submit)
+	{
+		VkSetLatencyMarkerInfoNV latency_marker_info = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+		latency_marker_info.marker = VK_LATENCY_MARKER_SIMULATION_END_NV;
+		latency_marker_info.presentID = next_present_id;
+		device->get_device_table().vkSetLatencyMarkerNV(device->get_device(), swapchain, &latency_marker_info);
+
+		latency_marker_info.marker = VK_LATENCY_MARKER_RENDERSUBMIT_END_NV;
+		device->get_device_table().vkSetLatencyMarkerNV(device->get_device(), swapchain, &latency_marker_info);
+	}
+}
+
+void WSI::emit_marker_pre_present()
+{
+	if (device->get_device_features().supports_low_latency2_nv && swapchain &&
+	    low_latency_mode_enable_gpu_submit)
+	{
+		VkSetLatencyMarkerInfoNV latency_marker_info = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+		latency_marker_info.marker = VK_LATENCY_MARKER_PRESENT_START_NV;
+		latency_marker_info.presentID = next_present_id;
+		device->get_device_table().vkSetLatencyMarkerNV(device->get_device(), swapchain, &latency_marker_info);
+	}
+	else if (device->get_device_features().anti_lag_features.antiLag && low_latency_anti_lag_present_valid)
+	{
+		VkAntiLagDataAMD anti_lag = { VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD };
+		VkAntiLagPresentationInfoAMD present_info = { VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD };
+		anti_lag.pPresentationInfo = &present_info;
+		present_info.stage = VK_ANTI_LAG_STAGE_PRESENT_AMD;
+		present_info.frameIndex = low_latency_semaphore_value;
+		anti_lag.mode = low_latency_mode_enable_gpu_submit ? VK_ANTI_LAG_MODE_ON_AMD : VK_ANTI_LAG_MODE_OFF_AMD;
+		device->get_device_table().vkAntiLagUpdateAMD(device->get_device(), &anti_lag);
+		low_latency_anti_lag_present_valid = false;
+	}
+}
+
+void WSI::emit_marker_post_present()
+{
+	if (device->get_device_features().supports_low_latency2_nv && swapchain &&
+	    low_latency_mode_enable_gpu_submit)
+	{
+		VkSetLatencyMarkerInfoNV latency_marker_info = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+		latency_marker_info.marker = VK_LATENCY_MARKER_PRESENT_END_NV;
+		latency_marker_info.presentID = next_present_id;
+		device->get_device_table().vkSetLatencyMarkerNV(device->get_device(), swapchain, &latency_marker_info);
+	}
+}
+
+void WSI::set_present_low_latency_mode(bool enable)
+{
+	low_latency_mode_enable_present = enable;
+}
+
+void WSI::set_gpu_submit_low_latency_mode(bool enable)
+{
+	if (device && device->get_device_features().supports_low_latency2_nv && swapchain &&
+	    low_latency_mode_enable_gpu_submit != enable)
+	{
+		VkLatencySleepModeInfoNV sleep_mode_info = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV };
+		sleep_mode_info.lowLatencyBoost = enable;
+		sleep_mode_info.lowLatencyMode = enable;
+		if (table->vkSetLatencySleepModeNV(context->get_device(), swapchain, &sleep_mode_info) != VK_SUCCESS)
+			LOGE("Failed to set low latency sleep mode.\n");
+	}
+
+	low_latency_mode_enable_gpu_submit = enable;
 }
 
 #ifdef HAVE_WSI_DXGI_INTEROP
@@ -587,9 +741,10 @@ bool WSI::begin_frame_dxgi()
 
 	while (!acquire)
 	{
-		if (!dxgi->acquire(acquire, swapchain_index))
+		if (!dxgi->acquire(acquire))
 			return false;
 
+		swapchain_index = 0;
 		acquire->signal_external();
 		has_acquired_swapchain_index = true;
 
@@ -683,7 +838,7 @@ bool WSI::begin_frame()
 		Fence fence;
 
 		// TODO: Improve this with fancier approaches as needed.
-		if (low_latency_mode_enable &&
+		if (low_latency_mode_enable_present &&
 		    !device->get_device_features().present_wait_features.presentWait &&
 		    current_present_mode == PresentMode::SyncToVBlank)
 		{
@@ -747,6 +902,8 @@ bool WSI::begin_frame()
 			platform->event_swapchain_index(device.get(), swapchain_index);
 
 			device->set_acquire_semaphore(swapchain_index, acquire);
+			if (device->get_device_features().present_id_features.presentId)
+				device->set_present_id(swapchain, next_present_id);
 		}
 		else if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
 		{
@@ -781,6 +938,21 @@ bool WSI::end_frame_dxgi()
 }
 #endif
 
+void WSI::set_frame_duplication_aware(bool enable)
+{
+	frame_dupe_aware = enable;
+	if (!has_acquired_swapchain_index && current_frame_dupe_aware != frame_dupe_aware)
+	{
+		current_frame_dupe_aware = frame_dupe_aware;
+		update_framebuffer(swapchain_width, swapchain_height);
+	}
+}
+
+void WSI::set_next_present_is_duplicated()
+{
+	next_present_is_dupe = true;
+}
+
 bool WSI::end_frame()
 {
 	device->end_frame_context();
@@ -798,6 +970,7 @@ bool WSI::end_frame()
 		if (!device->swapchain_touched())
 			return true;
 
+		emit_end_of_frame_markers();
 		has_acquired_swapchain_index = false;
 
 #ifdef HAVE_WSI_DXGI_INTEROP
@@ -822,15 +995,22 @@ bool WSI::end_frame()
 		info.pImageIndices = &swapchain_index;
 		info.pResults = &result;
 
-		VkSwapchainPresentFenceInfoEXT present_fence = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT };
-		VkSwapchainPresentModeInfoEXT present_mode_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT };
+		VkSwapchainPresentFenceInfoKHR present_fence = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR };
+		VkSwapchainPresentModeInfoKHR present_mode_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR };
 		VkPresentIdKHR present_id_info = { VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+		VkPresentId2KHR present_id2_info = { VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR };
 
-		if (device->get_device_features().present_id_features.presentId)
+		if (supports_present_wait2)
+		{
+			present_id2_info.swapchainCount = 1;
+			present_id2_info.pPresentIds = &next_present_id;
+			present_id2_info.pNext = info.pNext;
+			info.pNext = &present_id2_info;
+		}
+		else if (device->get_device_features().present_id_features.presentId)
 		{
 			present_id_info.swapchainCount = 1;
-			present_id_info.pPresentIds = &present_id;
-			present_id++;
+			present_id_info.pPresentIds = &next_present_id;
 			present_id_info.pNext = info.pNext;
 			info.pNext = &present_id_info;
 		}
@@ -859,11 +1039,13 @@ bool WSI::end_frame()
 		auto present_ts = device->write_calibrated_timestamp();
 
 		device->external_queue_lock();
+		emit_marker_pre_present();
 #if defined(ANDROID) && defined(HAVE_SWAPPY)
 		VkResult overall = SwappyVk_queuePresent(device->get_current_present_queue(), &info);
 #else
 		VkResult overall = table->vkQueuePresentKHR(device->get_current_present_queue(), &info);
 #endif
+		emit_marker_post_present();
 		device->external_queue_unlock();
 
 		device->register_time_interval("WSI", std::move(present_ts), device->write_calibrated_timestamp(), "present");
@@ -888,13 +1070,29 @@ bool WSI::end_frame()
 		LOGI("vkQueuePresentKHR took %.3f ms.\n", (present_end - present_start) * 1e-6);
 #endif
 
+		bool dupes_frame = next_present_is_dupe && current_frame_dupe_aware && !low_latency_mode_enable_present;
+
 		// The presentID only seems to get updated if QueuePresent returns success.
 		// This makes sense I guess. Record the latest present ID which was successfully presented
 		// so we don't risk deadlock.
 		if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
-		    device->get_device_features().present_id_features.presentId)
+		    (device->get_device_features().present_id_features.presentId || supports_present_wait2) &&
+		    !dupes_frame)
 		{
-			present_last_id = present_id;
+			present_last_id = next_present_id;
+		}
+
+		next_present_id++;
+		next_present_is_dupe = false;
+
+		if (dupes_frame)
+		{
+			duplicated_frames++;
+		}
+		else
+		{
+			last_duplicated_frames = duplicated_frames;
+			duplicated_frames = 0;
 		}
 
 		if (overall == VK_SUBOPTIMAL_KHR || result == VK_SUBOPTIMAL_KHR)
@@ -917,6 +1115,9 @@ bool WSI::end_frame()
 		}
 		else
 		{
+			if (device->get_device_features().swapchain_maintenance1_features.swapchainMaintenance1)
+				deferred_semaphore.push_back({ std::move(release_semaphores[swapchain_index]), last_present_fence });
+
 			// Cannot release the WSI wait semaphore until we observe that the image has been
 			// waited on again.
 			// Could make this a bit tighter with swapchain_maintenance1, but not that important here.
@@ -924,18 +1125,37 @@ bool WSI::end_frame()
 		}
 
 		// Re-init swapchain.
-		if (present_mode != current_present_mode || backbuffer_format != current_backbuffer_format ||
-		    extra_usage != current_extra_usage)
+		if (present_mode != current_present_mode ||
+		    has_backbuffer_format_delta() ||
+		    extra_usage != current_extra_usage ||
+		    compression.type != current_compression.type ||
+		    compression.fixed_rates != current_compression.fixed_rates ||
+		    frame_dupe_aware != current_frame_dupe_aware)
 		{
 			current_present_mode = present_mode;
 			current_backbuffer_format = backbuffer_format;
 			current_extra_usage = extra_usage;
+			current_compression = compression;
+			current_custom_backbuffer_format = custom_backbuffer_format;
+			current_frame_dupe_aware = frame_dupe_aware;
 			update_framebuffer(swapchain_width, swapchain_height);
 		}
 	}
 
-	nonblock_delete_swapchains();
+	nonblock_delete_swapchain_resources();
 	return true;
+}
+
+bool WSI::has_backbuffer_format_delta() const
+{
+	bool has_format_delta = backbuffer_format != current_backbuffer_format;
+	if (!has_format_delta && backbuffer_format == BackbufferFormat::Custom)
+	{
+		has_format_delta = current_custom_backbuffer_format.format != custom_backbuffer_format.format ||
+		                   current_custom_backbuffer_format.colorSpace != custom_backbuffer_format.colorSpace;
+	}
+
+	return has_format_delta;
 }
 
 void WSI::update_framebuffer(unsigned width, unsigned height)
@@ -1039,11 +1259,34 @@ void WSI::set_extra_usage_flags(VkImageUsageFlags usage)
 void WSI::set_backbuffer_format(BackbufferFormat format)
 {
 	backbuffer_format = format;
-	if (!has_acquired_swapchain_index && backbuffer_format != current_backbuffer_format)
+
+	if (!has_acquired_swapchain_index && has_backbuffer_format_delta())
 	{
 		current_backbuffer_format = backbuffer_format;
+		current_custom_backbuffer_format = custom_backbuffer_format;
 		update_framebuffer(swapchain_width, swapchain_height);
 	}
+}
+
+void WSI::set_image_compression_control(const ImageCompression &comp)
+{
+	if (device && !device->get_device_features().image_compression_control_swapchain_features.imageCompressionControlSwapchain)
+		return;
+
+	compression = comp;
+	if (!has_acquired_swapchain_index &&
+	    (compression.type != current_compression.type ||
+	     compression.fixed_rates != current_compression.fixed_rates))
+	{
+		current_compression = compression;
+		update_framebuffer(swapchain_width, swapchain_height);
+	}
+}
+
+void WSI::set_custom_backbuffer_format(VkSurfaceFormatKHR format)
+{
+	custom_backbuffer_format = format;
+	set_backbuffer_format(BackbufferFormat::Custom);
 }
 
 void WSI::set_backbuffer_srgb(bool enable)
@@ -1053,6 +1296,8 @@ void WSI::set_backbuffer_srgb(bool enable)
 
 void WSI::teardown()
 {
+	low_latency_semaphore.reset();
+
 	if (platform)
 		platform->release_resources();
 
@@ -1128,7 +1373,16 @@ VkSurfaceFormatKHR WSI::find_suitable_present_format(const std::vector<VkSurface
 		if (!device->image_format_is_supported(formats[i].format, features))
 			continue;
 
-		if (desired_format == BackbufferFormat::DisplayP3)
+		if (desired_format == BackbufferFormat::Custom)
+		{
+			if (formats[i].colorSpace == current_custom_backbuffer_format.colorSpace &&
+			    formats[i].format == current_custom_backbuffer_format.format)
+			{
+				format = formats[i];
+				break;
+			}
+		}
+		else if (desired_format == BackbufferFormat::DisplayP3)
 		{
 			if (formats[i].colorSpace == VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT &&
 			    (formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
@@ -1155,6 +1409,15 @@ VkSurfaceFormatKHR WSI::find_suitable_present_format(const std::vector<VkSurface
 			if (formats[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
 			    (formats[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
 			     formats[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32))
+			{
+				format = formats[i];
+				break;
+			}
+		}
+		else if (desired_format == BackbufferFormat::scRGB)
+		{
+			if (formats[i].colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT &&
+			    formats[i].format == VK_FORMAT_R16G16B16A16_SFLOAT)
 			{
 				format = formats[i];
 				break;
@@ -1192,12 +1455,17 @@ VkSurfaceFormatKHR WSI::find_suitable_present_format(const std::vector<VkSurface
 struct SurfaceInfo
 {
 	VkPhysicalDeviceSurfaceInfo2KHR surface_info;
-	VkSurfacePresentModeEXT present_mode;
+	VkSurfacePresentModeKHR present_mode;
 	VkSurfaceCapabilitiesKHR surface_capabilities;
 	std::vector<VkSurfaceFormatKHR> formats;
-	VkSwapchainPresentModesCreateInfoEXT present_modes_info;
+	VkSwapchainPresentModesCreateInfoKHR present_modes_info;
+	VkImageCompressionControlEXT compression_control;
+	VkImageCompressionFixedRateFlagsEXT compression_control_fixed_rates;
+	VkSurfaceCapabilitiesPresentId2KHR present_id2;
+	VkSurfaceCapabilitiesPresentWait2KHR present_wait2;
 	std::vector<VkPresentModeKHR> present_mode_compat_group;
 	const void *swapchain_pnext;
+	VkSwapchainLatencyCreateInfoNV latency_create_info;
 #ifdef _WIN32
 	VkSurfaceFullScreenExclusiveInfoEXT exclusive_info;
 	VkSurfaceFullScreenExclusiveWin32InfoEXT exclusive_info_win32;
@@ -1206,6 +1474,7 @@ struct SurfaceInfo
 
 static bool init_surface_info(Device &device, WSIPlatform &platform,
 	VkSurfaceKHR surface, BackbufferFormat format,
+	const WSI::ImageCompression &compression,
 	PresentMode present_mode, SurfaceInfo &info, bool low_latency_mode_enable)
 {
 	if (surface == VK_NULL_HANDLE)
@@ -1242,7 +1511,8 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 		if (ext.driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS)
 			prefer_exclusive = false; // Broken on Intel Windows
 
-		if (ext.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY && format == BackbufferFormat::HDR10)
+		if (ext.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY &&
+		    (format == BackbufferFormat::HDR10 || format == BackbufferFormat::scRGB))
 		{
 			LOGI("Win32: HDR requested on AMD Windows. Forcing exclusive fullscreen, or HDR will not work properly.\n");
 			prefer_exclusive = true;
@@ -1349,6 +1619,15 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 	if (ext.supports_surface_capabilities2)
 	{
 		VkSurfaceCapabilities2KHR surface_capabilities2 = { VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR };
+
+		if (ext.present_id2_features.presentId2 && ext.present_wait2_features.presentWait2)
+		{
+			info.present_wait2 = { VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR };
+			info.present_id2 = { VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR };
+			info.present_wait2.pNext = &info.present_id2;
+			surface_capabilities2.pNext = &info.present_wait2;
+		}
+
 		if (vkGetPhysicalDeviceSurfaceCapabilities2KHR(gpu, &info.surface_info, &surface_capabilities2) != VK_SUCCESS)
 			return false;
 		info.surface_capabilities = surface_capabilities2.surfaceCapabilities;
@@ -1364,8 +1643,8 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 	    ext.supports_surface_capabilities2)
 	{
 		VkSurfaceCapabilities2KHR surface_capabilities2 = { VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR };
-		VkSurfacePresentModeCompatibilityEXT present_mode_caps =
-		    { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_EXT };
+		VkSurfacePresentModeCompatibilityKHR present_mode_caps =
+		    { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR };
 		std::vector<VkPresentModeKHR> present_mode_compat_group;
 
 		present_mode_compat_group.resize(32);
@@ -1374,7 +1653,7 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 
 		info.present_mode.pNext = const_cast<void *>(info.surface_info.pNext);
 		info.surface_info.pNext = &info.present_mode;
-		info.present_mode = { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT };
+		info.present_mode = { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR };
 		info.present_mode.presentMode = swapchain_present_mode;
 
 		surface_capabilities2.pNext = &present_mode_caps;
@@ -1407,8 +1686,15 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 
 			// Accept the present mode if it does not modify minImageCount.
 			// If image count changes, we should probably recreate the swapchain.
-			if (surface_capabilities2.surfaceCapabilities.minImageCount == info.surface_capabilities.minImageCount)
+			// If we have present wait we're at no risk of adding more latency, so just go ahead.
+			if (surface_capabilities2.surfaceCapabilities.minImageCount == info.surface_capabilities.minImageCount ||
+			    device.get_device_features().present_wait_features.presentWait)
+			{
 				info.present_mode_compat_group.push_back(mode);
+				info.surface_capabilities.minImageCount =
+						std::max<uint32_t>(info.surface_capabilities.minImageCount,
+						                   surface_capabilities2.surfaceCapabilities.minImageCount);
+			}
 		}
 	}
 
@@ -1465,7 +1751,7 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 	// Allow for seamless toggle between presentation modes.
 	if (ext.swapchain_maintenance1_features.swapchainMaintenance1)
 	{
-		info.present_modes_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT };
+		info.present_modes_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR };
 		info.present_modes_info.pNext = const_cast<void *>(info.swapchain_pnext);
 		info.present_modes_info.presentModeCount = info.present_mode_compat_group.size();
 		info.present_modes_info.pPresentModes = info.present_mode_compat_group.data();
@@ -1474,14 +1760,49 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 
 	info.present_mode.presentMode = swapchain_present_mode;
 
+	if (ext.image_compression_control_swapchain_features.imageCompressionControlSwapchain &&
+	    compression.type != VK_IMAGE_COMPRESSION_DEFAULT_EXT)
+	{
+		// There is no VU that we cannot just pass in whatever we want here,
+		// but we might not be honored if we pass in something unsupported.
+		// That's fine for now.
+		info.compression_control = { VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT };
+		info.compression_control.pNext = info.swapchain_pnext;
+		info.compression_control.flags = compression.type;
+		if (compression.type == VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT)
+		{
+			info.compression_control_fixed_rates = compression.fixed_rates;
+			info.compression_control.pFixedRateFlags = &info.compression_control_fixed_rates;
+			info.compression_control.compressionControlPlaneCount = 1;
+			LOGI("Using fixed-rate compression for swapchain (flags #%08x).\n", compression.fixed_rates);
+		}
+		else if (compression.type == VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT)
+			LOGI("Using default fixed-rate compression for swapchain.\n");
+		else if (compression.type == VK_IMAGE_COMPRESSION_DISABLED_EXT)
+			LOGI("Disabling compression for swapchain.\n");
+
+		info.swapchain_pnext = &info.compression_control;
+	}
+
+	if (ext.supports_low_latency2_nv)
+	{
+		info.latency_create_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
+		info.latency_create_info.latencyModeEnable = VK_TRUE;
+		info.latency_create_info.pNext = info.swapchain_pnext;
+		info.swapchain_pnext = &info.latency_create_info;
+	}
+
 	return true;
 }
 
 WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 {
 	SurfaceInfo surface_info = {};
-	if (!init_surface_info(*device, *platform, surface, current_backbuffer_format, current_present_mode, surface_info, low_latency_mode_enable))
+	if (!init_surface_info(*device, *platform, surface, current_backbuffer_format, current_compression,
+	                       current_present_mode, surface_info, low_latency_mode_enable_present))
+	{
 		return SwapchainError::Error;
+	}
 	const auto &caps = surface_info.surface_capabilities;
 
 	// Happens on Windows when you minimize a window.
@@ -1506,8 +1827,10 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 
 	if (surface_format.format == VK_FORMAT_UNDEFINED &&
 	    (attempt_backbuffer_format == BackbufferFormat::HDR10 ||
+	     attempt_backbuffer_format == BackbufferFormat::scRGB ||
 	     attempt_backbuffer_format == BackbufferFormat::DisplayP3 ||
-	     attempt_backbuffer_format == BackbufferFormat::UNORMPassthrough))
+	     attempt_backbuffer_format == BackbufferFormat::UNORMPassthrough ||
+	     attempt_backbuffer_format == BackbufferFormat::Custom))
 	{
 		LOGW("Could not find suitable present format for HDR. Attempting fallback to UNORM.\n");
 		attempt_backbuffer_format = BackbufferFormat::UNORM;
@@ -1619,7 +1942,12 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 	    std::max(std::min(height, caps.maxImageExtent.height), caps.minImageExtent.height);
 
 	uint32_t desired_swapchain_images =
-		low_latency_mode_enable && current_present_mode == PresentMode::SyncToVBlank ? 2 : 3;
+		low_latency_mode_enable_present && current_present_mode == PresentMode::SyncToVBlank ? 2 : 3;
+
+	// Need a deeper swapchain to avoid potential stalls when duping frames.
+	// We only do this when present wait is supported, so latency should not be compromised.
+	if (current_frame_dupe_aware && device->get_device_features().present_wait_features.presentWait)
+		desired_swapchain_images = 5;
 
 	desired_swapchain_images = Util::get_environment_uint("GRANITE_VULKAN_SWAPCHAIN_IMAGES", desired_swapchain_images);
 	LOGI("Targeting %u swapchain images.\n", desired_swapchain_images);
@@ -1670,12 +1998,29 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 	}
 
 	platform->event_swapchain_destroyed();
+
+	supports_present_wait2 = surface_info.present_id2.presentId2Supported &&
+	                         surface_info.present_wait2.presentWait2Supported;
+
+	if (supports_present_wait2)
+		info.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+
 	auto res = table->vkCreateSwapchainKHR(context->get_device(), &info, nullptr, &swapchain);
 	platform->destroy_swapchain_resources(old_swapchain);
 	table->vkDestroySwapchainKHR(context->get_device(), old_swapchain, nullptr);
 	has_acquired_swapchain_index = false;
-	present_id = 0;
+	next_present_id = 1;
 	present_last_id = 0;
+	device->set_present_id(VK_NULL_HANDLE, 0);
+
+	if (device->get_device_features().supports_low_latency2_nv)
+	{
+		VkLatencySleepModeInfoNV sleep_mode_info = { VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV };
+		sleep_mode_info.lowLatencyBoost = low_latency_mode_enable_gpu_submit;
+		sleep_mode_info.lowLatencyMode = low_latency_mode_enable_gpu_submit;
+		if (table->vkSetLatencySleepModeNV(context->get_device(), swapchain, &sleep_mode_info) != VK_SUCCESS)
+			LOGE("Failed to set low latency sleep mode.\n");
+	}
 
 	active_present_mode = info.presentMode;
 	present_mode_compat_group = std::move(surface_info.present_mode_compat_group);
@@ -1723,7 +2068,7 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 	                                  swapchain_current_prerotate);
 
 	if (swapchain_surface_format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
-	    device->get_device_features().supports_hdr_metadata)
+	    valid_hdr_metadata && device->get_device_features().supports_hdr_metadata)
 	{
 		table->vkSetHdrMetadataEXT(device->get_device(), 1, &swapchain, &hdr_metadata);
 	}
@@ -1761,5 +2106,7 @@ void WSIPlatform::destroy_swapchain_resources(VkSwapchainKHR) {}
 void WSIPlatform::event_frame_tick(double, double) {}
 void WSIPlatform::event_swapchain_index(Device *, unsigned) {}
 void WSIPlatform::begin_drop_event() {}
+void WSIPlatform::begin_soft_keyboard(const std::string &) {}
+void WSIPlatform::end_soft_keyboard() {}
 void WSIPlatform::show_message_box(const std::string &, Vulkan::WSIPlatform::MessageType) {}
 }

@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -60,7 +60,7 @@ struct ResourceLayout
 	uint32_t push_constant_size = 0;
 	uint32_t spec_constant_mask = 0;
 	uint32_t bindless_set_mask = 0;
-	enum { Version = 4 };
+	enum { Version = 5 };
 
 	bool unserialize(const uint8_t *data, size_t size);
 	bool serialize(uint8_t *data, size_t size) const;
@@ -95,9 +95,19 @@ union ResourceBinding
 	{
 		VkDescriptorImageInfo fp;
 		VkDescriptorImageInfo integer;
+		const uint8_t *fp_ptr;
+		const uint8_t *integer_ptr;
+		const uint8_t *sampler_ptr;
 	} image;
 
-	VkBufferView buffer_view;
+	VkDescriptorAddressInfoEXT buffer_addr;
+	VkAccelerationStructureKHR rtas;
+
+	union
+	{
+		VkBufferView handle;
+		const uint8_t *ptr;
+	} buffer_view;
 };
 
 struct ResourceBindings

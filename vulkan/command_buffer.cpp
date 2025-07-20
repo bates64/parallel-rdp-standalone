@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -60,6 +60,20 @@ CommandBuffer::CommandBuffer(Device *device_, VkCommandBuffer cmd_, VkPipelineCa
 			(features.vk13_props.maxSubgroupSize << 8);
 
 	device->lock.read_only_cache.lock_read();
+
+	if (device->get_device_features().supports_descriptor_buffer &&
+	    (type == Type::Generic || type == Type::AsyncCompute))
+	{
+		VkDescriptorBufferBindingInfoEXT buf_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT };
+		buf_info.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+		                 VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+		                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+		                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+		                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		buf_info.address = device->managers.descriptor_buffer.get_heap_address();
+		table.vkCmdBindDescriptorBuffersEXT(cmd, 1, &buf_info);
+		desc_buffer_enable = true;
+	}
 }
 
 CommandBuffer::~CommandBuffer()
@@ -246,6 +260,32 @@ void CommandBuffer::clear_quad(const VkClearRect &rect, const VkClearAttachment 
 	table.vkCmdClearAttachments(cmd, num_attachments, attachments, 1, &tmp_rect);
 }
 
+void CommandBuffer::begin_barrier_batch()
+{
+	VK_ASSERT(!barrier_batch.active);
+	barrier_batch.active = true;
+}
+
+void CommandBuffer::end_barrier_batch()
+{
+	VK_ASSERT(barrier_batch.active);
+	barrier_batch.active = false;
+
+	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	dep.pMemoryBarriers = barrier_batch.memory_barriers.data();
+	dep.memoryBarrierCount = barrier_batch.memory_barriers.size();
+	dep.pBufferMemoryBarriers = barrier_batch.buffer_barriers.data();
+	dep.bufferMemoryBarrierCount = barrier_batch.buffer_barriers.size();
+	dep.pImageMemoryBarriers = barrier_batch.image_barriers.data();
+	dep.imageMemoryBarrierCount = barrier_batch.image_barriers.size();
+
+	barrier(dep);
+
+	barrier_batch.memory_barriers.clear();
+	barrier_batch.buffer_barriers.clear();
+	barrier_batch.image_barriers.clear();
+}
+
 void CommandBuffer::full_barrier()
 {
 	VK_ASSERT(!actual_render_pass);
@@ -348,6 +388,35 @@ void CommandBuffer::barrier(const VkDependencyInfo &dep)
 {
 	VK_ASSERT(!actual_render_pass);
 	VK_ASSERT(!framebuffer);
+
+	if (barrier_batch.active)
+	{
+		if (dep.memoryBarrierCount)
+		{
+			barrier_batch.memory_barriers.insert(
+					barrier_batch.memory_barriers.end(),
+					dep.pMemoryBarriers,
+					dep.pMemoryBarriers + dep.memoryBarrierCount);
+		}
+
+		if (dep.bufferMemoryBarrierCount)
+		{
+			barrier_batch.buffer_barriers.insert(
+					barrier_batch.buffer_barriers.end(),
+					dep.pBufferMemoryBarriers,
+					dep.pBufferMemoryBarriers + dep.bufferMemoryBarrierCount);
+		}
+
+		if (dep.imageMemoryBarrierCount)
+		{
+			barrier_batch.image_barriers.insert(
+					barrier_batch.image_barriers.end(),
+					dep.pImageMemoryBarriers,
+					dep.pImageMemoryBarriers + dep.imageMemoryBarrierCount);
+		}
+
+		return;
+	}
 
 #ifdef VULKAN_DEBUG
 	VkPipelineStageFlags2 stages = 0;
@@ -782,6 +851,8 @@ void CommandBuffer::begin_context()
 
 	if (debug_channel_buffer)
 		set_storage_buffer(VULKAN_NUM_DESCRIPTOR_SETS - 1, VULKAN_NUM_BINDINGS - 1, *debug_channel_buffer);
+
+	VK_ASSERT(!barrier_batch.active);
 }
 
 void CommandBuffer::begin_compute()
@@ -1138,11 +1209,30 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 
 	auto &table = device->get_device_table();
 
+	VkPipelineCreateFlags2CreateInfoKHR flags2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR };
+	if (compile.static_state.state.indirect_bindable)
+	{
+		flags2.flags |= VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+		flags2.pNext = info.pNext;
+		info.pNext = &flags2;
+
+		auto supported_stages = device->get_device_features().
+				device_generated_commands_properties.supportedIndirectCommandsShaderStagesPipelineBinding;
+		(void)supported_stages;
+		VK_ASSERT((supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+	}
+
 	if (mode == CompileMode::FailOnCompileRequired)
+	{
 		info.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		flags2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	}
+
+	if (device->get_device_features().supports_descriptor_buffer)
+		info.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
 
 	auto start_ts = Util::get_current_time_nsecs();
-	VkResult vr = table.vkCreateComputePipelines(device->get_device(), compile.cache, 1, &info, nullptr, &compute_pipeline);
+	VkResult vr = device->pipeline_binary_cache.create_pipeline(&info, compile.cache, &compute_pipeline);
 	auto end_ts = Util::get_current_time_nsecs();
 	log_compile_time("compute", compile.hash, end_ts - start_ts, vr, mode);
 
@@ -1172,7 +1262,7 @@ void CommandBuffer::extract_pipeline_state(DeferredPipelineCompile &compile) con
 	if (is_compute)
 		update_hash_compute_pipeline(compile);
 	else
-		update_hash_graphics_pipeline(compile, CompileMode::AsyncThread, nullptr);
+		update_hash_graphics_pipeline(compile, nullptr);
 }
 
 bool CommandBuffer::setup_subgroup_size_control(
@@ -1227,10 +1317,6 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
 	{
 		return {};
 	}
-
-	// Unsupported. Gets pretty complicated since if any dependent pipeline fails, we have to abort.
-	if (mode == CompileMode::FailOnCompileRequired && !compile.program_group.empty())
-		return {};
 
 	// Viewport state
 	VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
@@ -1483,52 +1569,21 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
 	pipe.pStages = stages;
 	pipe.stageCount = num_stages;
 
-	VkGraphicsPipelineShaderGroupsCreateInfoNV groups_info =
-			{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_SHADER_GROUPS_CREATE_INFO_NV };
-	VkGraphicsShaderGroupCreateInfoNV self_group =
-			{ VK_STRUCTURE_TYPE_GRAPHICS_SHADER_GROUP_CREATE_INFO_NV };
-	Util::SmallVector<VkPipeline, 64> pipelines;
-
-	if (mode == CompileMode::IndirectBindable)
-		pipe.flags |= VK_PIPELINE_CREATE_INDIRECT_BINDABLE_BIT_NV;
-
-	if (!compile.program_group.empty())
+	VkPipelineCreateFlags2CreateInfoKHR flags2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR };
+	if (compile.static_state.state.indirect_bindable)
 	{
-		DeferredPipelineCompile tmp_compile = compile;
-		tmp_compile.program_group.clear();
-		pipelines.reserve(compile.program_group.size());
+		flags2.flags |= VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+		flags2.pNext = pipe.pNext;
+		pipe.pNext = &flags2;
 
-		for (auto *p : compile.program_group)
-		{
-			tmp_compile.program = p;
-			update_hash_graphics_pipeline(tmp_compile, CompileMode::IndirectBindable, nullptr);
-			auto group_pipeline = p->get_pipeline(tmp_compile.hash);
-			if (group_pipeline.pipeline == VK_NULL_HANDLE)
-				group_pipeline = build_graphics_pipeline(device, tmp_compile, CompileMode::IndirectBindable);
-
-			if (group_pipeline.pipeline == VK_NULL_HANDLE)
-			{
-				LOGE("Failed to compile group pipeline.\n");
-				return {};
-			}
-
-			pipelines.push_back(group_pipeline.pipeline);
-		}
-
-		self_group.stageCount = pipe.stageCount;
-		self_group.pStages = pipe.pStages;
-		self_group.pVertexInputState = pipe.pVertexInputState;
-
-		// Compile each program individually. Then we just link them.
-		pipe.flags |= VK_PIPELINE_CREATE_INDIRECT_BINDABLE_BIT_NV;
-
-		groups_info.pNext = pipe.pNext;
-		pipe.pNext = &groups_info;
-		// Trying to use pGroups[0] through self pPipeline reference crashes NV driver.
-		groups_info.pPipelines = pipelines.data() + 1;
-		groups_info.pipelineCount = uint32_t(pipelines.size() - 1);
-		groups_info.pGroups = &self_group;
-		groups_info.groupCount = 1;
+		auto supported_stages = device->get_device_features().
+				device_generated_commands_properties.supportedIndirectCommandsShaderStagesPipelineBinding;
+		(void)supported_stages;
+		VK_ASSERT(!compile.program->get_shader(ShaderStage::Vertex) || (supported_stages & VK_SHADER_STAGE_VERTEX_BIT) != 0);
+		VK_ASSERT(!compile.program->get_shader(ShaderStage::Fragment) || (supported_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0);
+		VK_ASSERT(!compile.program->get_shader(ShaderStage::Mesh) || (supported_stages & VK_SHADER_STAGE_MESH_BIT_EXT) != 0);
+		VK_ASSERT(!compile.program->get_shader(ShaderStage::Task) || (supported_stages & VK_SHADER_STAGE_TASK_BIT_EXT) != 0);
+		VK_ASSERT(!compile.program->get_shader(ShaderStage::Compute) || (supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
 	}
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
@@ -1539,10 +1594,16 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
 	auto &table = device->get_device_table();
 
 	if (mode == CompileMode::FailOnCompileRequired)
+	{
 		pipe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		flags2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	}
+
+	if (device->get_device_features().supports_descriptor_buffer)
+		pipe.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
 
 	auto start_ts = Util::get_current_time_nsecs();
-	VkResult res = table.vkCreateGraphicsPipelines(device->get_device(), compile.cache, 1, &pipe, nullptr, &pipeline);
+	VkResult res = device->pipeline_binary_cache.create_pipeline(&pipe, compile.cache, &pipeline);
 	auto end_ts = Util::get_current_time_nsecs();
 	log_compile_time("graphics", compile.hash, end_ts - start_ts, res, mode);
 
@@ -1603,8 +1664,7 @@ void CommandBuffer::update_hash_compute_pipeline(DeferredPipelineCompile &compil
 	compile.hash = h.get();
 }
 
-void CommandBuffer::update_hash_graphics_pipeline(DeferredPipelineCompile &compile,
-                                                  CompileMode mode, uint32_t *out_active_vbos)
+void CommandBuffer::update_hash_graphics_pipeline(DeferredPipelineCompile &compile, uint32_t *out_active_vbos)
 {
 	Hasher h;
 	uint32_t active_vbos = 0;
@@ -1628,8 +1688,6 @@ void CommandBuffer::update_hash_graphics_pipeline(DeferredPipelineCompile &compi
 	h.u64(compile.compatible_render_pass->get_hash());
 	h.u32(compile.subpass_index);
 	h.u64(compile.program->get_hash());
-	for (auto *p : compile.program_group)
-		h.u64(p->get_hash());
 	h.u64(compile.layout->get_hash());
 	h.data(compile.static_state.words, sizeof(compile.static_state.words));
 
@@ -1654,7 +1712,6 @@ void CommandBuffer::update_hash_graphics_pipeline(DeferredPipelineCompile &compi
 	for_each_bit(combined_spec_constant, [&](uint32_t bit) {
 		h.u32(compile.potential_static_state.spec_constants[bit]);
 	});
-	h.s32(mode == CompileMode::IndirectBindable);
 
 	if (compile.program->get_shader(ShaderStage::Task))
 	{
@@ -1694,7 +1751,7 @@ void CommandBuffer::update_hash_graphics_pipeline(DeferredPipelineCompile &compi
 bool CommandBuffer::flush_graphics_pipeline(bool synchronous)
 {
 	auto mode = synchronous ? CompileMode::Sync : CompileMode::FailOnCompileRequired;
-	update_hash_graphics_pipeline(pipeline_state, mode, &active_vbos);
+	update_hash_graphics_pipeline(pipeline_state, &active_vbos);
 	current_pipeline = pipeline_state.program->get_pipeline(pipeline_state.hash);
 	if (current_pipeline.pipeline == VK_NULL_HANDLE)
 		current_pipeline = build_graphics_pipeline(device, pipeline_state, mode);
@@ -1713,6 +1770,7 @@ void CommandBuffer::bind_pipeline(VkPipelineBindPoint bind_point, VkPipeline pip
 
 VkPipeline CommandBuffer::flush_compute_state(bool synchronous)
 {
+	VK_ASSERT(!barrier_batch.active);
 	if (!pipeline_state.program)
 		return VK_NULL_HANDLE;
 	VK_ASSERT(pipeline_state.layout);
@@ -1752,6 +1810,7 @@ VkPipeline CommandBuffer::flush_compute_state(bool synchronous)
 
 VkPipeline CommandBuffer::flush_render_state(bool synchronous)
 {
+	VK_ASSERT(!barrier_batch.active);
 	if (!pipeline_state.program)
 		return VK_NULL_HANDLE;
 	VK_ASSERT(pipeline_state.layout);
@@ -2035,23 +2094,26 @@ void CommandBuffer::set_program(const std::string &task, const std::string &mesh
 }
 #endif
 
-void CommandBuffer::set_program_group(Program *const *programs, unsigned num_programs,
-                                      const PipelineLayout *layout)
+VkIndirectExecutionSetEXT
+CommandBuffer::bake_and_set_program_group(Program *const *programs, unsigned num_programs,
+										  const ExecutionSetSpecializationConstants *spec_constants,
+                                          const PipelineLayout *layout)
 {
-	pipeline_state.program = num_programs ? programs[0] : nullptr;
-	pipeline_state.program_group = { programs, programs + num_programs };
 	current_pipeline = {};
+	pipeline_state.program = nullptr;
 	set_dirty(COMMAND_BUFFER_DIRTY_PIPELINE_BIT);
 
 	VK_ASSERT(device->get_device_features().device_generated_commands_features.deviceGeneratedCommands);
 
 	if (!num_programs)
-		return;
+		return VK_NULL_HANDLE;
 
-	VK_ASSERT(framebuffer && pipeline_state.program->get_shader(ShaderStage::Fragment));
 #ifdef VULKAN_DEBUG
 	for (unsigned i = 0; i < num_programs; i++)
-		VK_ASSERT(pipeline_state.program_group[i]->get_shader(ShaderStage::Fragment));
+	{
+		VK_ASSERT((framebuffer && programs[i]->get_shader(ShaderStage::Fragment)) ||
+		          (!framebuffer && programs[i]->get_shader(ShaderStage::Compute)));
+	}
 #endif
 
 	if (!layout && pipeline_state.program)
@@ -2063,6 +2125,76 @@ void CommandBuffer::set_program_group(Program *const *programs, unsigned num_pro
 	}
 
 	set_program_layout(layout);
+
+	bool is_compute_pso = programs[0]->get_shader(ShaderStage::Compute);
+
+	VkIndirectExecutionSetPipelineInfoEXT pipeline_info = { VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_PIPELINE_INFO_EXT };
+	VkIndirectExecutionSetCreateInfoEXT info = { VK_STRUCTURE_TYPE_INDIRECT_EXECUTION_SET_CREATE_INFO_EXT };
+	info.type = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT;
+	info.info.pPipelineInfo = &pipeline_info;
+	pipeline_info.maxPipelineCount = num_programs;
+
+	VkIndirectExecutionSetEXT execution_set = VK_NULL_HANDLE;
+
+	for (unsigned i = 0; i < num_programs; i++)
+	{
+		pipeline_state.program = programs[i];
+		pipeline_state.static_state.state.indirect_bindable = 1;
+		set_dirty(COMMAND_BUFFER_DIRTY_PIPELINE_BIT | COMMAND_BUFFER_DIRTY_STATIC_STATE_BIT);
+
+		if (spec_constants)
+		{
+			set_specialization_constant_mask(spec_constants[i].mask);
+			for_each_bit(spec_constants[i].mask, [&](uint32_t bit) {
+				set_specialization_constant(bit, spec_constants[i].constants[bit]);
+			});
+		}
+
+		if (is_compute_pso)
+		{
+			if (!flush_compute_pipeline(true))
+			{
+				LOGE("Failed to flush compute pipeline state for indirect execution set.\n");
+				return VK_NULL_HANDLE;
+			}
+		}
+		else
+		{
+			if (!flush_graphics_pipeline(true))
+			{
+				LOGE("Failed to flush graphics pipeline state for indirect execution set.\n");
+				return VK_NULL_HANDLE;
+			}
+		}
+
+		// If creating these is expensive, we may want to consider a hash'n'cache approach or explicit ownership.
+		// There really shouldn't be many of these per frame though.
+		if (i == 0)
+		{
+			// Index 0 is implicitly written on creation.
+			pipeline_info.initialPipeline = current_pipeline.pipeline;
+			if (table.vkCreateIndirectExecutionSetEXT(device->get_device(), &info, nullptr, &execution_set) != VK_SUCCESS)
+			{
+				LOGE("Failed to create indirect execution set.\n");
+				return VK_NULL_HANDLE;
+			}
+
+			device->destroy_indirect_execution_set(execution_set);
+		}
+		else
+		{
+			VkWriteIndirectExecutionSetPipelineEXT write = { VK_STRUCTURE_TYPE_WRITE_INDIRECT_EXECUTION_SET_PIPELINE_EXT };
+			write.index = i;
+			write.pipeline = current_pipeline.pipeline;
+			table.vkUpdateIndirectExecutionSetPipelineEXT(device->get_device(), execution_set, 1, &write);
+		}
+	}
+
+	// The initial pipeline must be bound when preprocessing and executing.
+	table.vkCmdBindPipeline(cmd, is_compute_pso ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+	                        pipeline_info.initialPipeline);
+
+	return execution_set;
 }
 
 void CommandBuffer::set_program(Program *program)
@@ -2071,7 +2203,7 @@ void CommandBuffer::set_program(Program *program)
 		return;
 
 	pipeline_state.program = program;
-	pipeline_state.program_group.clear();
+	pipeline_state.static_state.state.indirect_bindable = 0;
 	current_pipeline = {};
 
 	set_dirty(COMMAND_BUFFER_DIRTY_PIPELINE_BIT);
@@ -2194,6 +2326,12 @@ void *CommandBuffer::update_buffer(const Buffer &buffer, VkDeviceSize offset, Vk
 	return data.host;
 }
 
+void CommandBuffer::update_buffer_inline(const Buffer &buffer, VkDeviceSize offset, VkDeviceSize size, const void *data)
+{
+	VK_ASSERT(size <= 64 * 1024);
+	table.vkCmdUpdateBuffer(cmd, buffer.get_buffer(), offset, size, data);
+}
+
 void *CommandBuffer::update_image(const Image &image, const VkOffset3D &offset, const VkExtent3D &extent,
                                   uint32_t row_length, uint32_t image_height,
                                   const VkImageSubresourceLayers &subresource)
@@ -2265,7 +2403,29 @@ void CommandBuffer::set_uniform_buffer(unsigned set, unsigned binding, const Buf
 	VK_ASSERT(buffer.get_create_info().usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 	auto &b = bindings.bindings[set][binding];
 
-	if (buffer.get_cookie() == bindings.cookies[set][binding] && b.buffer.dynamic.range == range)
+	if (desc_buffer_enable)
+	{
+		if (range == VK_WHOLE_SIZE)
+			range = buffer.get_create_info().size - offset;
+
+		if (buffer.get_cookie() == bindings.cookies[set][binding] &&
+		    b.buffer_addr.address == buffer.get_device_address() + offset &&
+		    b.buffer_addr.range == range)
+		{
+			return;
+		}
+
+		b.buffer_addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+		b.buffer_addr.pNext = nullptr;
+		b.buffer_addr.address = buffer.get_device_address() + offset;
+		b.buffer_addr.range = range;
+		b.buffer_addr.format = VK_FORMAT_UNDEFINED;
+
+		bindings.cookies[set][binding] = buffer.get_cookie();
+		bindings.secondary_cookies[set][binding] = 0;
+		dirty_sets_realloc |= 1u << set;
+	}
+	else if (buffer.get_cookie() == bindings.cookies[set][binding] && b.buffer.dynamic.range == range)
 	{
 		if (b.buffer.push.offset != offset)
 		{
@@ -2291,11 +2451,37 @@ void CommandBuffer::set_storage_buffer(unsigned set, unsigned binding, const Buf
 	VK_ASSERT(buffer.get_create_info().usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 	auto &b = bindings.bindings[set][binding];
 
-	if (buffer.get_cookie() == bindings.cookies[set][binding] && b.buffer.dynamic.offset == offset && b.buffer.dynamic.range == range)
-		return;
+	if (desc_buffer_enable)
+	{
+		if (range == VK_WHOLE_SIZE)
+			range = buffer.get_create_info().size - offset;
 
-	b.buffer.dynamic = { buffer.get_buffer(), offset, range };
-	b.buffer.push = b.buffer.dynamic;
+		if (buffer.get_cookie() == bindings.cookies[set][binding] &&
+		    b.buffer_addr.address == buffer.get_device_address() + offset &&
+		    b.buffer_addr.range == range)
+		{
+			return;
+		}
+
+		b.buffer_addr.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+		b.buffer_addr.pNext = nullptr;
+		b.buffer_addr.address = buffer.get_device_address() + offset;
+		b.buffer_addr.range = range;
+		b.buffer_addr.format = VK_FORMAT_UNDEFINED;
+	}
+	else
+	{
+		if (buffer.get_cookie() == bindings.cookies[set][binding] &&
+		    b.buffer.dynamic.offset == offset &&
+		    b.buffer.dynamic.range == range)
+		{
+			return;
+		}
+
+		b.buffer.dynamic = {buffer.get_buffer(), offset, range};
+		b.buffer.push = b.buffer.dynamic;
+	}
+
 	bindings.cookies[set][binding] = buffer.get_cookie();
 	bindings.secondary_cookies[set][binding] = 0;
 	dirty_sets_realloc |= 1u << set;
@@ -2311,6 +2497,23 @@ void CommandBuffer::set_storage_buffer(unsigned set, unsigned binding, const Buf
 	set_storage_buffer(set, binding, buffer, 0, buffer.get_create_info().size);
 }
 
+void CommandBuffer::set_rtas(unsigned set, unsigned binding, const RTAS &rtas)
+{
+	VK_ASSERT(set < VULKAN_NUM_DESCRIPTOR_SETS);
+	VK_ASSERT(binding < VULKAN_NUM_BINDINGS);
+	VK_ASSERT(rtas.get_type() == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+	auto &b = bindings.bindings[set][binding];
+
+	if (rtas.get_cookie() == bindings.cookies[set][binding])
+		return;
+	bindings.cookies[set][binding] = rtas.get_cookie();
+
+	if (desc_buffer_enable)
+		b.buffer_addr.address = rtas.get_device_address();
+	else
+		b.rtas = rtas.get_rtas();
+}
+
 void CommandBuffer::set_sampler(unsigned set, unsigned binding, const Sampler &sampler)
 {
 	VK_ASSERT(set < VULKAN_NUM_DESCRIPTOR_SETS);
@@ -2321,19 +2524,32 @@ void CommandBuffer::set_sampler(unsigned set, unsigned binding, const Sampler &s
 	auto &b = bindings.bindings[set][binding];
 	b.image.fp.sampler = sampler.get_sampler();
 	b.image.integer.sampler = sampler.get_sampler();
+	if (desc_buffer_enable)
+		b.image.sampler_ptr = sampler.get_descriptor_payload().ptr;
 	dirty_sets_realloc |= 1u << set;
 	bindings.secondary_cookies[set][binding] = sampler.get_cookie();
 }
 
-void CommandBuffer::set_buffer_view_common(unsigned set, unsigned binding, const BufferView &view)
+void CommandBuffer::set_buffer_view_common(unsigned set, unsigned binding, const BufferView &view,
+                                           VkDescriptorType desc_type)
 {
 	VK_ASSERT(set < VULKAN_NUM_DESCRIPTOR_SETS);
 	VK_ASSERT(binding < VULKAN_NUM_BINDINGS);
-	if (view.get_cookie() == bindings.cookies[set][binding])
+
+	auto cookie = view.get_cookie() + (desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+	if (cookie == bindings.cookies[set][binding])
 		return;
 	auto &b = bindings.bindings[set][binding];
-	b.buffer_view = view.get_view();
-	bindings.cookies[set][binding] = view.get_cookie();
+
+	if (desc_buffer_enable)
+	{
+		b.buffer_view.ptr = desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ?
+		                    view.get_uniform_payload().ptr : view.get_storage_payload().ptr;
+	}
+	else
+		b.buffer_view.handle = view.get_view();
+
+	bindings.cookies[set][binding] = cookie;
 	bindings.secondary_cookies[set][binding] = 0;
 	dirty_sets_realloc |= 1u << set;
 }
@@ -2341,13 +2557,13 @@ void CommandBuffer::set_buffer_view_common(unsigned set, unsigned binding, const
 void CommandBuffer::set_buffer_view(unsigned set, unsigned binding, const BufferView &view)
 {
 	VK_ASSERT(view.get_buffer().get_create_info().usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT);
-	set_buffer_view_common(set, binding, view);
+	set_buffer_view_common(set, binding, view, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
 }
 
 void CommandBuffer::set_storage_buffer_view(unsigned set, unsigned binding, const BufferView &view)
 {
 	VK_ASSERT(view.get_buffer().get_create_info().usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
-	set_buffer_view_common(set, binding, view);
+	set_buffer_view_common(set, binding, view, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
 }
 
 void CommandBuffer::set_input_attachments(unsigned set, unsigned start_binding)
@@ -2374,16 +2590,21 @@ void CommandBuffer::set_input_attachments(unsigned set, unsigned start_binding)
 		auto &b = bindings.bindings[set][start_binding + i];
 		b.image.fp.imageLayout = ref.layout;
 		b.image.integer.imageLayout = ref.layout;
-		b.image.fp.imageView = view->get_float_view();
-		b.image.integer.imageView = view->get_integer_view();
+		b.image.fp.imageView = view->get_float_view().view;
+		b.image.integer.imageView = view->get_integer_view().view;
+		if (desc_buffer_enable)
+		{
+			b.image.fp_ptr = view->get_float_view().sampled.ptr;
+			b.image.integer_ptr = view->get_integer_view().sampled.ptr;
+		}
 		bindings.cookies[set][start_binding + i] = view->get_cookie();
 		dirty_sets_realloc |= 1u << set;
 	}
 }
 
 void CommandBuffer::set_texture(unsigned set, unsigned binding,
-                                VkImageView float_view, VkImageView integer_view,
-                                VkImageLayout layout,
+                                VkImageView float_view, VkImageView integer_view, VkImageLayout layout,
+                                const uint8_t *float_ptr, const uint8_t *integer_ptr,
                                 uint64_t cookie)
 {
 	VK_ASSERT(set < VULKAN_NUM_DESCRIPTOR_SETS);
@@ -2397,46 +2618,63 @@ void CommandBuffer::set_texture(unsigned set, unsigned binding,
 	b.image.fp.imageView = float_view;
 	b.image.integer.imageLayout = layout;
 	b.image.integer.imageView = integer_view;
+	if (desc_buffer_enable)
+	{
+		b.image.fp_ptr = float_ptr;
+		b.image.integer_ptr = integer_ptr;
+	}
 	bindings.cookies[set][binding] = cookie;
 	dirty_sets_realloc |= 1u << set;
 }
 
-void CommandBuffer::set_bindless(unsigned set, VkDescriptorSet desc_set)
+void CommandBuffer::set_bindless(unsigned set, const BindlessDescriptorSet &handle)
 {
 	VK_ASSERT(set < VULKAN_NUM_DESCRIPTOR_SETS);
-	bindless_sets[set] = desc_set;
+	VK_ASSERT(handle.valid);
+	if (desc_buffer_enable)
+		desc_buffer_offsets[set] = handle.handle.offset;
+	else
+		bindless_sets[set] = handle.handle.set;
 	dirty_sets_realloc |= 1u << set;
 }
 
 void CommandBuffer::set_texture(unsigned set, unsigned binding, const ImageView &view)
 {
 	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_SAMPLED_BIT);
-	set_texture(set, binding, view.get_float_view(), view.get_integer_view(),
-	            view.get_image().get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), view.get_cookie());
+	auto &fp = view.get_float_view();
+	auto &integer = view.get_integer_view();
+	set_texture(set, binding, fp.view, integer.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+	            fp.sampled.ptr, integer.sampled.ptr,
+	            view.get_cookie());
 }
 
 enum CookieBits
 {
 	COOKIE_BIT_UNORM = 1 << 0,
-	COOKIE_BIT_SRGB = 1 << 1
+	COOKIE_BIT_SRGB = 1 << 1,
+	COOKIE_BIT_PER_MIP = 1 << 4
 };
 
 void CommandBuffer::set_unorm_texture(unsigned set, unsigned binding, const ImageView &view)
 {
 	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_SAMPLED_BIT);
-	auto unorm_view = view.get_unorm_view();
-	VK_ASSERT(unorm_view != VK_NULL_HANDLE);
-	set_texture(set, binding, unorm_view, unorm_view,
-	            view.get_image().get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), view.get_cookie() | COOKIE_BIT_UNORM);
+	auto &unorm_view = view.get_unorm_view();
+	VK_ASSERT(unorm_view.view != VK_NULL_HANDLE);
+	set_texture(set, binding,
+				unorm_view.view, unorm_view.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+				unorm_view.sampled.ptr, unorm_view.sampled.ptr,
+				view.get_cookie() | COOKIE_BIT_UNORM);
 }
 
 void CommandBuffer::set_srgb_texture(unsigned set, unsigned binding, const ImageView &view)
 {
 	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_SAMPLED_BIT);
-	auto srgb_view = view.get_srgb_view();
-	VK_ASSERT(srgb_view != VK_NULL_HANDLE);
-	set_texture(set, binding, srgb_view, srgb_view,
-	            view.get_image().get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), view.get_cookie() | COOKIE_BIT_SRGB);
+	auto &srgb_view = view.get_srgb_view();
+	VK_ASSERT(srgb_view.view != VK_NULL_HANDLE);
+	set_texture(set, binding,
+	            srgb_view.view, srgb_view.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+	            srgb_view.sampled.ptr, srgb_view.sampled.ptr,
+	            view.get_cookie() | COOKIE_BIT_SRGB);
 }
 
 void CommandBuffer::set_texture(unsigned set, unsigned binding, const ImageView &view, const Sampler &sampler)
@@ -2463,17 +2701,46 @@ void CommandBuffer::set_sampler(unsigned set, unsigned binding, StockSampler sto
 void CommandBuffer::set_storage_texture(unsigned set, unsigned binding, const ImageView &view)
 {
 	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_STORAGE_BIT);
-	set_texture(set, binding, view.get_float_view(), view.get_integer_view(),
-	            view.get_image().get_layout(VK_IMAGE_LAYOUT_GENERAL), view.get_cookie());
+	auto &fp = view.get_float_view();
+	set_texture(set, binding, fp.view, fp.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_GENERAL),
+	            fp.storage.ptr, fp.storage.ptr,
+	            view.get_cookie());
+}
+
+void CommandBuffer::set_storage_texture_level(unsigned set, unsigned binding,
+                                              const Vulkan::ImageView &view, unsigned level)
+{
+	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_STORAGE_BIT);
+	auto &mip_view = view.get_mip_view(level);
+	set_texture(set, binding, mip_view.view, mip_view.view,
+	            view.get_image().get_layout(VK_IMAGE_LAYOUT_GENERAL),
+	            mip_view.storage.ptr, mip_view.storage.ptr,
+	            view.get_cookie() | COOKIE_BIT_PER_MIP | level);
 }
 
 void CommandBuffer::set_unorm_storage_texture(unsigned set, unsigned binding, const ImageView &view)
 {
 	VK_ASSERT(view.get_image().get_create_info().usage & VK_IMAGE_USAGE_STORAGE_BIT);
-	auto unorm_view = view.get_unorm_view();
-	VK_ASSERT(unorm_view != VK_NULL_HANDLE);
-	set_texture(set, binding, unorm_view, unorm_view,
-	            view.get_image().get_layout(VK_IMAGE_LAYOUT_GENERAL), view.get_cookie() | COOKIE_BIT_UNORM);
+	auto &unorm_view = view.get_unorm_view();
+	VK_ASSERT(unorm_view.view != VK_NULL_HANDLE);
+	set_texture(set, binding, unorm_view.view, unorm_view.view, view.get_image().get_layout(VK_IMAGE_LAYOUT_GENERAL),
+				unorm_view.storage.ptr, unorm_view.storage.ptr,
+				view.get_cookie() | COOKIE_BIT_UNORM);
+}
+
+void CommandBuffer::flush_descriptor_offsets(uint32_t &first_set, uint32_t &set_count)
+{
+	if (!set_count)
+		return;
+
+	// We only have one global descriptor buffer.
+	static uint32_t indices[VULKAN_NUM_DESCRIPTOR_SETS];
+
+	table.vkCmdSetDescriptorBufferOffsetsEXT(
+			cmd, actual_render_pass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
+			current_pipeline_layout, first_set, set_count, indices, desc_buffer_offsets + first_set);
+
+	set_count = 0;
 }
 
 void CommandBuffer::flush_descriptor_binds(const VkDescriptorSet *sets,
@@ -2484,8 +2751,8 @@ void CommandBuffer::flush_descriptor_binds(const VkDescriptorSet *sets,
 		return;
 
 	table.vkCmdBindDescriptorSets(
-	    cmd, actual_render_pass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
-	    current_pipeline_layout, first_set, set_count, sets, num_dynamic_offsets, dynamic_offsets);
+			cmd, actual_render_pass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
+			current_pipeline_layout, first_set, set_count, sets, num_dynamic_offsets, dynamic_offsets);
 
 	set_count = 0;
 	num_dynamic_offsets = 0;
@@ -2495,7 +2762,9 @@ void CommandBuffer::rebind_descriptor_set(uint32_t set, VkDescriptorSet *sets, u
                                           uint32_t *dynamic_offsets, uint32_t &num_dynamic_offsets)
 {
 	if (set_count == 0)
+	{
 		first_set = set;
+	}
 	else if (first_set + set_count != set)
 	{
 		flush_descriptor_binds(sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
@@ -2525,6 +2794,21 @@ void CommandBuffer::rebind_descriptor_set(uint32_t set, VkDescriptorSet *sets, u
 	sets[set_count++] = allocated_sets[set];
 }
 
+void CommandBuffer::rebind_descriptor_offset(uint32_t set, uint32_t &first_set, uint32_t &set_count)
+{
+	if (set_count == 0)
+	{
+		first_set = set;
+	}
+	else if (first_set + set_count != set)
+	{
+		flush_descriptor_offsets(first_set, set_count);
+		first_set = set;
+	}
+
+	set_count++;
+}
+
 void CommandBuffer::validate_descriptor_binds(uint32_t set)
 {
 #ifdef VULKAN_DEBUG
@@ -2548,13 +2832,22 @@ void CommandBuffer::validate_descriptor_binds(uint32_t set)
 			             VK_ASSERT(bindings.bindings[set][binding + i].buffer.dynamic.buffer != VK_NULL_HANDLE);
 	             });
 
+	// RTAS
+	for_each_bit(set_layout.rtas_mask,
+	             [&](uint32_t binding)
+	             {
+		             unsigned array_size = set_layout.array_size[binding];
+		             for (unsigned i = 0; i < array_size; i++)
+			             VK_ASSERT(bindings.bindings[set][binding + i].rtas != VK_NULL_HANDLE);
+	             });
+
 	// Texel buffers
 	for_each_bit(set_layout.sampled_texel_buffer_mask | set_layout.storage_texel_buffer_mask,
 	             [&](uint32_t binding)
 	             {
 		             unsigned array_size = set_layout.array_size[binding];
 		             for (unsigned i = 0; i < array_size; i++)
-			             VK_ASSERT(bindings.bindings[set][binding + i].buffer_view != VK_NULL_HANDLE);
+			             VK_ASSERT(bindings.bindings[set][binding + i].buffer_view.handle != VK_NULL_HANDLE);
 	             });
 
 	// Sampled images
@@ -2618,9 +2911,194 @@ void CommandBuffer::push_descriptor_set(uint32_t set)
 
 	VkDescriptorUpdateTemplate update_template = pipeline_state.layout->get_update_template(set);
 	VK_ASSERT(update_template);
-	table.vkCmdPushDescriptorSetWithTemplateKHR(
+	table.vkCmdPushDescriptorSetWithTemplate(
 		cmd, update_template,
 		pipeline_state.layout->get_layout(), set, bindings.bindings[set]);
+}
+
+void CommandBuffer::allocate_descriptor_offset(uint32_t set, uint32_t &first_set, uint32_t &set_count)
+{
+	if (set_count == 0)
+	{
+		first_set = set;
+	}
+	else if (first_set + set_count != set)
+	{
+		flush_descriptor_offsets(first_set, set_count);
+		first_set = set;
+	}
+
+	auto &layout = pipeline_state.layout->get_resource_layout();
+	if (layout.bindless_descriptor_set_mask & (1u << set))
+	{
+		set_count++;
+		return;
+	}
+
+	auto &set_layout = layout.sets[set];
+	auto *set_allocator = pipeline_state.layout->get_allocator(set);
+	auto size = set_allocator->get_size();
+
+	auto align = device->get_device_features().descriptor_buffer_properties.descriptorBufferOffsetAlignment;
+	desc_buffer_alloc_offset = (desc_buffer_alloc_offset + align - 1) & ~(align - 1);
+
+	if (desc_buffer_alloc_offset + size > desc_buffer.get_size())
+	{
+		// Page in a new block.
+		if (desc_buffer.get_size())
+			device->free_descriptor_buffer_allocation(desc_buffer);
+
+		// The descriptor heap is precious, don't be too wasteful.
+		VkDeviceSize padded_size = std::max<VkDeviceSize>(size, 16 * 1024);
+		desc_buffer = device->managers.descriptor_buffer.allocate(padded_size);
+		desc_buffer_alloc_offset = 0;
+	}
+
+	desc_buffer_offsets[set] = desc_buffer.get_offset() + desc_buffer_alloc_offset;
+	auto *mapped = device->managers.descriptor_buffer.get_mapped_heap() +
+	               desc_buffer.get_offset() + desc_buffer_alloc_offset;
+
+	VkDescriptorGetInfoEXT info = { VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT };
+
+	Util::for_each_bit(set_layout.sampled_image_mask, [&](unsigned binding) {
+		// TODO: Figure out something smarter for combined image samplers.
+		// Most likely we can cache the combined variant for normal stock samplers.
+		info.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			if (set_layout.fp_mask & (1u << binding))
+				info.data.pSampledImage = &bindings.bindings[set][binding + i].image.fp;
+			else
+				info.data.pSampledImage = &bindings.bindings[set][binding + i].image.integer;
+
+			VK_ASSERT(info.data.pSampledImage->imageView && info.data.pSampledImage->sampler);
+
+			table.vkGetDescriptorEXT(
+					device->get_device(), &info,
+					device->get_device_features().descriptor_buffer_properties.combinedImageSamplerDescriptorSize,
+					mapped + set_allocator->get_binding_offset(binding + i));
+		}
+	});
+
+	Util::for_each_bit(set_layout.separate_image_mask, [&](unsigned binding) {
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			auto *ptr = (set_layout.fp_mask & (1u << binding)) != 0 ?
+			            bindings.bindings[set][binding + i].image.fp_ptr :
+			            bindings.bindings[set][binding + i].image.integer_ptr;
+			VK_ASSERT(ptr);
+			device->managers.descriptor_buffer.copy_sampled_image(
+					mapped + set_allocator->get_binding_offset(binding + i), ptr);
+		}
+	});
+
+	Util::for_each_bit(set_layout.input_attachment_mask, [&](unsigned binding) {
+		// The layout of input attachments is somewhat volatile depending on the subpass,
+		// and I can't be arsed to plumb all that through.
+		// Could take advantage of descriptorBufferIgnoreLayouts, but, eh ...
+		info.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			if (set_layout.fp_mask & (1u << binding))
+				info.data.pInputAttachmentImage = &bindings.bindings[set][binding + i].image.fp;
+			else
+				info.data.pInputAttachmentImage = &bindings.bindings[set][binding + i].image.integer;
+
+			VK_ASSERT(info.data.pSampledImage->imageView);
+
+			table.vkGetDescriptorEXT(
+					device->get_device(), &info,
+					device->get_device_features().descriptor_buffer_properties.inputAttachmentDescriptorSize,
+					mapped + set_allocator->get_binding_offset(binding + i));
+		}
+	});
+
+	Util::for_each_bit(set_layout.storage_image_mask, [&](unsigned binding) {
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			auto *ptr = bindings.bindings[set][binding + i].image.fp_ptr;
+			VK_ASSERT(ptr);
+			device->managers.descriptor_buffer.copy_storage_image(
+					mapped + set_allocator->get_binding_offset(binding + i), ptr);
+		}
+	});
+
+	Util::for_each_bit(set_layout.sampler_mask, [&](unsigned binding) {
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			auto *ptr = bindings.bindings[set][binding + i].image.sampler_ptr;
+			VK_ASSERT(ptr);
+			device->managers.descriptor_buffer.copy_sampler(mapped + set_allocator->get_binding_offset(binding + i), ptr);
+		}
+	});
+
+	auto ubo_size = device->managers.descriptor_buffer.get_descriptor_size_for_type(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+	auto ssbo_size = device->managers.descriptor_buffer.get_descriptor_size_for_type(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+	auto rtas_size = device->managers.descriptor_buffer.get_descriptor_size_for_type(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+
+	// UBOs and SSBOs cannot really be cached since there is no view and they are expected to get suballocated anyway.
+	Util::for_each_bit(set_layout.uniform_buffer_mask, [&](unsigned binding) {
+		info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			info.data.pUniformBuffer = &bindings.bindings[set][binding + i].buffer_addr;
+			VK_ASSERT(info.data.pUniformBuffer->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT &&
+			          info.data.pUniformBuffer->address);
+			table.vkGetDescriptorEXT(
+					device->get_device(), &info,
+					ubo_size, mapped + set_allocator->get_binding_offset(binding + i));
+		}
+	});
+
+	Util::for_each_bit(set_layout.storage_buffer_mask, [&](unsigned binding) {
+		info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			info.data.pStorageBuffer = &bindings.bindings[set][binding + i].buffer_addr;
+			VK_ASSERT(info.data.pStorageBuffer->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT &&
+			          info.data.pStorageBuffer->address);
+			table.vkGetDescriptorEXT(
+					device->get_device(), &info,
+					ssbo_size, mapped + set_allocator->get_binding_offset(binding + i));
+		}
+	});
+
+	Util::for_each_bit(set_layout.rtas_mask, [&](unsigned binding) {
+		info.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			info.data.accelerationStructure = bindings.bindings[set][binding + i].buffer_addr.address;
+			VK_ASSERT(info.data.accelerationStructure != 0);
+			table.vkGetDescriptorEXT(
+					device->get_device(), &info,
+					rtas_size, mapped + set_allocator->get_binding_offset(binding + i));
+		}
+	});
+
+	Util::for_each_bit(set_layout.sampled_texel_buffer_mask, [&](unsigned binding) {
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			VK_ASSERT(bindings.bindings[set][binding + i].buffer_view.ptr);
+			device->managers.descriptor_buffer.copy_uniform_texel(
+					mapped + set_allocator->get_binding_offset(binding + i),
+					bindings.bindings[set][binding + i].buffer_view.ptr);
+		}
+	});
+
+	Util::for_each_bit(set_layout.storage_texel_buffer_mask, [&](unsigned binding) {
+		for (unsigned i = 0; i < set_layout.array_size[binding]; i++)
+		{
+			VK_ASSERT(bindings.bindings[set][binding + i].buffer_view.ptr);
+			device->managers.descriptor_buffer.copy_storage_texel(
+					mapped + set_allocator->get_binding_offset(binding + i),
+					bindings.bindings[set][binding + i].buffer_view.ptr);
+		}
+	});
+
+	desc_buffer_alloc_offset += size;
+	set_count++;
 }
 
 void CommandBuffer::flush_descriptor_set(uint32_t set, VkDescriptorSet *sets,
@@ -2628,7 +3106,9 @@ void CommandBuffer::flush_descriptor_set(uint32_t set, VkDescriptorSet *sets,
                                          uint32_t *dynamic_offsets, uint32_t &num_dynamic_offsets)
 {
 	if (set_count == 0)
+	{
 		first_set = set;
+	}
 	else if (first_set + set_count != set)
 	{
 		flush_descriptor_binds(sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
@@ -2671,30 +3151,48 @@ void CommandBuffer::flush_descriptor_sets()
 
 	uint32_t first_set = 0;
 	uint32_t set_count = 0;
-	VkDescriptorSet sets[VULKAN_NUM_DESCRIPTOR_SETS];
-	uint32_t dynamic_offsets[VULKAN_NUM_DYNAMIC_UBOS];
-	uint32_t num_dynamic_offsets = 0;
 
 	dirty_sets_rebind |= dirty_sets_realloc;
 	uint32_t set_update_mask = layout.descriptor_set_mask & dirty_sets_rebind;
 
-	uint32_t push_set_index = pipeline_state.layout->get_push_set_index();
-	if (push_set_index != UINT32_MAX && (dirty_sets_rebind & (1u << push_set_index)) != 0)
+	if (desc_buffer_enable)
 	{
-		push_descriptor_set(push_set_index);
-		set_update_mask &= ~(1u << push_set_index);
-	}
+		for_each_bit(set_update_mask, [&](uint32_t set)
+		{
+			if ((dirty_sets_realloc & (1u << set)) != 0)
+				allocate_descriptor_offset(set, first_set, set_count);
+			else
+				rebind_descriptor_offset(set, first_set, set_count);
+		});
 
-	for_each_bit(set_update_mask, [&](uint32_t set) {
-		if ((dirty_sets_realloc & (1u << set)) != 0)
-			flush_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
-		else
-			rebind_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
-	});
+		flush_descriptor_offsets(first_set, set_count);
+	}
+	else
+	{
+		VkDescriptorSet sets[VULKAN_NUM_DESCRIPTOR_SETS];
+		uint32_t dynamic_offsets[VULKAN_NUM_DYNAMIC_UBOS];
+		uint32_t num_dynamic_offsets = 0;
+
+		uint32_t push_set_index = pipeline_state.layout->get_push_set_index();
+		if (push_set_index != UINT32_MAX && (dirty_sets_rebind & (1u << push_set_index)) != 0)
+		{
+			push_descriptor_set(push_set_index);
+			set_update_mask &= ~(1u << push_set_index);
+		}
+
+		for_each_bit(set_update_mask, [&](uint32_t set)
+		{
+			if ((dirty_sets_realloc & (1u << set)) != 0)
+				flush_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
+			else
+				rebind_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
+		});
+
+		flush_descriptor_binds(sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
+	}
 
 	dirty_sets_realloc = 0;
 	dirty_sets_rebind = 0;
-	flush_descriptor_binds(sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
 }
 
 void CommandBuffer::draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance)
@@ -2865,14 +3363,15 @@ void CommandBuffer::dispatch_indirect(const Buffer &buffer, VkDeviceSize offset)
 }
 
 void CommandBuffer::execute_indirect_commands(
+		VkIndirectExecutionSetEXT execution_set,
 		const IndirectLayout *indirect_layout, uint32_t sequences,
 		const Vulkan::Buffer &indirect, VkDeviceSize offset,
-		const Vulkan::Buffer *count, size_t count_offset)
+		const Vulkan::Buffer *count, size_t count_offset,
+		CommandBuffer &preprocess)
 {
-	VK_ASSERT((is_compute && indirect_layout->get_bind_point() == VK_PIPELINE_BIND_POINT_COMPUTE) ||
-	          (!is_compute && indirect_layout->get_bind_point() == VK_PIPELINE_BIND_POINT_GRAPHICS));
+	VK_ASSERT((is_compute && (indirect_layout->get_shader_stages() & VK_SHADER_STAGE_COMPUTE_BIT) != 0) ||
+	          (!is_compute && (indirect_layout->get_shader_stages() & VK_SHADER_STAGE_COMPUTE_BIT) == 0));
 	VK_ASSERT(device->get_device_features().device_generated_commands_features.deviceGeneratedCommands);
-	VK_ASSERT(!is_compute || device->get_device_features().device_generated_commands_compute_features.deviceGeneratedCompute);
 
 	if (is_compute)
 	{
@@ -2892,44 +3391,56 @@ void CommandBuffer::execute_indirect_commands(
 	}
 
 	// TODO: Linearly allocate these, but big indirect commands like these
-	// should only be done once per render pass anyways.
-	VkGeneratedCommandsMemoryRequirementsInfoNV generated =
-			{ VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_NV };
+	// should only be done a few times per render pass anyways.
+	VkGeneratedCommandsMemoryRequirementsInfoEXT generated =
+			{ VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT };
+	VkGeneratedCommandsPipelineInfoEXT pipeline =
+			{ VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT };
 	VkMemoryRequirements2 reqs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
 
-	generated.pipeline = current_pipeline.pipeline;
-	generated.pipelineBindPoint = indirect_layout->get_bind_point();
 	generated.indirectCommandsLayout = indirect_layout->get_layout();
-	generated.maxSequencesCount = sequences;
+	generated.maxSequenceCount = sequences;
+	generated.indirectExecutionSet = execution_set;
 
-	table.vkGetGeneratedCommandsMemoryRequirementsNV(device->get_device(), &generated, &reqs);
-
-	BufferCreateInfo bufinfo = {};
-	bufinfo.size = reqs.memoryRequirements.size;
-	bufinfo.domain = BufferDomain::Device;
-	bufinfo.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-	bufinfo.allocation_requirements = reqs.memoryRequirements;
-	auto preprocess_buffer = device->create_buffer(bufinfo);
-
-	VkIndirectCommandsStreamNV stream = {};
-	stream.buffer = indirect.get_buffer();
-	stream.offset = offset;
-
-	VkGeneratedCommandsInfoNV exec_info = { VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_NV };
-	exec_info.indirectCommandsLayout = indirect_layout->get_layout();
-	exec_info.pipelineBindPoint = indirect_layout->get_bind_point();
-	exec_info.streamCount = 1;
-	exec_info.pStreams = &stream;
-	exec_info.preprocessSize = reqs.memoryRequirements.size;
-	exec_info.preprocessBuffer = preprocess_buffer->get_buffer();
-	exec_info.sequencesCount = sequences;
-	exec_info.pipeline = current_pipeline.pipeline;
-	if (count)
+	if (execution_set == VK_NULL_HANDLE)
 	{
-		exec_info.sequencesCountBuffer = count->get_buffer();
-		exec_info.sequencesCountOffset = count_offset;
+		generated.pNext = &pipeline;
+		pipeline.pipeline = current_pipeline.pipeline;
 	}
-	table.vkCmdExecuteGeneratedCommandsNV(cmd, VK_FALSE, &exec_info);
+
+	table.vkGetGeneratedCommandsMemoryRequirementsEXT(device->get_device(), &generated, &reqs);
+
+	BufferHandle preprocess_buffer;
+
+	if (reqs.memoryRequirements.size)
+	{
+		BufferCreateInfo bufinfo = {};
+		bufinfo.size = reqs.memoryRequirements.size;
+		bufinfo.domain = BufferDomain::Device;
+		bufinfo.allocation_requirements = reqs.memoryRequirements;
+		bufinfo.usage = VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT_KHR | VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT;
+		preprocess_buffer = device->create_buffer(bufinfo);
+	}
+
+	VkGeneratedCommandsInfoEXT exec_info = { VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT };
+	exec_info.indirectCommandsLayout = indirect_layout->get_layout();
+	exec_info.shaderStages = indirect_layout->get_shader_stages();
+	exec_info.indirectAddress = indirect.get_device_address() + offset;
+	exec_info.indirectAddressSize = indirect.get_create_info().size - offset;
+	exec_info.preprocessSize = reqs.memoryRequirements.size;
+	exec_info.preprocessAddress = preprocess_buffer ? preprocess_buffer->get_device_address() : 0;
+	exec_info.maxSequenceCount = sequences;
+	exec_info.indirectExecutionSet = execution_set;
+
+	if (execution_set == VK_NULL_HANDLE)
+		exec_info.pNext = &pipeline;
+
+	if (count)
+		exec_info.sequenceCountAddress = count->get_device_address() + count_offset;
+
+	VK_ASSERT(preprocess.cmd != cmd);
+	table.vkCmdPreprocessGeneratedCommandsEXT(preprocess.cmd, &exec_info, cmd);
+	table.vkCmdExecuteGeneratedCommandsEXT(cmd, VK_TRUE, &exec_info);
 
 	// Everything is nuked after execute generated commands.
 	set_dirty(COMMAND_BUFFER_DYNAMIC_BITS |
@@ -2944,6 +3455,313 @@ void CommandBuffer::dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t grou
 		table.vkCmdDispatch(cmd, groups_x, groups_y, groups_z);
 	else
 		LOGE("Failed to flush render state, dispatch will be dropped.\n");
+}
+
+void CommandBuffer::begin_rtas_batch()
+{
+	VK_ASSERT(!framebuffer);
+	VK_ASSERT(!rtas_batch.in_batch);
+	rtas_batch.in_batch = true;
+}
+
+void CommandBuffer::emit_scratch_barrier()
+{
+	// If we're reusing the scratch buffer, we have to synchronize it.
+	barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+	        VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+	        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+	        VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+	        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+}
+
+void CommandBuffer::setup_batch(VkAccelerationStructureTypeKHR rtas_type)
+{
+	rtas_batch.geom_info.resize(rtas_batch.ranges.size());
+	rtas_batch.range_info_ptrs.resize(rtas_batch.ranges.size());
+
+	if (rtas_type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+	{
+		rtas_batch.range_infos.resize(rtas_batch.geometries.size());
+		rtas_batch.geometries_conv.resize(rtas_batch.geometries.size());
+	}
+	else
+	{
+		rtas_batch.range_infos.resize(rtas_batch.ranges.size());
+		rtas_batch.geometries_conv.resize(rtas_batch.ranges.size());
+	}
+
+	VkDeviceSize total_scratch = 0;
+	VkDeviceSize scratch_align =
+			device->get_device_features().rtas_properties.minAccelerationStructureScratchOffsetAlignment;
+	scratch_align -= 1;
+
+	for (size_t i = 0, n = rtas_batch.ranges.size(); i < n; i++)
+	{
+		auto &geom_info = rtas_batch.geom_info[i];
+		geom_info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+		geom_info.mode = rtas_batch.build_modes[i] == BuildMode::Build ?
+		                 VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR :
+		                 VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+		geom_info.type = rtas_type;
+
+		if (rtas_type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+		{
+			switch (rtas_batch.blas_modes[i])
+			{
+			case BLASMode::Static:
+				geom_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+				                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+				break;
+
+			case BLASMode::Skinned:
+				geom_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+				                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+				break;
+			}
+
+			rtas_batch.range_info_ptrs[i] = rtas_batch.range_infos.data() + rtas_batch.ranges[i].start;
+			geom_info.pGeometries = rtas_batch.geometries_conv.data() + rtas_batch.ranges[i].start;
+			geom_info.geometryCount = rtas_batch.ranges[i].count;
+		}
+		else
+		{
+			geom_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+			rtas_batch.range_info_ptrs[i] = rtas_batch.range_infos.data() + i;
+			geom_info.pGeometries = rtas_batch.geometries_conv.data() + i;
+			geom_info.geometryCount = 1;
+		}
+
+		geom_info.dstAccelerationStructure = rtas_batch.ranges[i].dst;
+		geom_info.srcAccelerationStructure = rtas_batch.ranges[i].src;
+
+		total_scratch = (total_scratch + scratch_align) & ~scratch_align;
+		total_scratch += rtas_batch.ranges[i].scratch;
+	}
+
+	// Safety net in case the implementation doesn't require scratch somehow.
+	total_scratch = std::max<VkDeviceSize>(total_scratch, 16);
+
+	if (!rtas_batch.scratch || total_scratch > rtas_batch.scratch->get_create_info().size)
+	{
+		BufferCreateInfo scratch_info = {};
+		scratch_info.domain = BufferDomain::Device;
+		// Let the size grow a bit to avoid too much realloc explosion.
+		scratch_info.size = !rtas_batch.scratch ? total_scratch : (total_scratch * 3 / 2);
+		scratch_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+		// Scratch buffers have higher VkBuffer alignment.
+		scratch_info.allocation_requirements.size = scratch_info.size;
+		scratch_info.allocation_requirements.memoryTypeBits = UINT32_MAX;
+		scratch_info.allocation_requirements.alignment = scratch_align + 1;
+
+		rtas_batch.scratch = device->create_buffer(scratch_info);
+	}
+	else
+	{
+		// Reusing memory, need barrier.
+		emit_scratch_barrier();
+	}
+
+	total_scratch = 0;
+	for (size_t i = 0, n = rtas_batch.ranges.size(); i < n; i++)
+	{
+		auto &geom_info = rtas_batch.geom_info[i];
+		total_scratch = (total_scratch + scratch_align) & ~scratch_align;
+		geom_info.scratchData.deviceAddress = rtas_batch.scratch->get_device_address() + total_scratch;
+		total_scratch += rtas_batch.ranges[i].scratch;
+	}
+}
+
+void CommandBuffer::build_blas_batch()
+{
+	setup_batch(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+
+	for (size_t i = 0, n = rtas_batch.geometries.size(); i < n; i++)
+	{
+		auto &geom = rtas_batch.geometries_conv[i];
+		auto &input = rtas_batch.geometries[i];
+		auto &range = rtas_batch.range_infos[i];
+		geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+		geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+
+		auto &tri = geom.geometry.triangles;
+		tri.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+
+		tri.vertexFormat = input.format;
+		tri.vertexData.deviceAddress = input.vbo;
+		tri.maxVertex = input.num_vertices - 1;
+		tri.vertexStride = input.stride;
+
+		tri.indexData.deviceAddress = input.ibo;
+		tri.indexType = input.index_type;
+		VK_ASSERT(input.ibo || input.index_type == VK_INDEX_TYPE_NONE_KHR);
+
+		tri.transformData.deviceAddress = input.transform;
+
+		// Rest is 0.
+		range.primitiveCount = input.num_primitives;
+	}
+
+	table.vkCmdBuildAccelerationStructuresKHR(
+			cmd, rtas_batch.ranges.size(), rtas_batch.geom_info.data(), rtas_batch.range_info_ptrs.data());
+}
+
+void CommandBuffer::build_tlas_batch()
+{
+	setup_batch(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+
+	// We have array-of-pointer situation since we don't guarantee linear addressing of instances.
+	// Ensure that all instances are backed by device addresses.
+
+	VkDeviceSize required_scratch_storage = 0;
+	for (auto &instance : rtas_batch.instances)
+	{
+		if (instance.bda == 0)
+		{
+			VK_ASSERT(instance.instance);
+			required_scratch_storage += sizeof(*instance.instance);
+		}
+	}
+
+	required_scratch_storage += rtas_batch.instances.size() * sizeof(VkDeviceAddress);
+
+	// Could add scratch for this, but we shouldn't be building more than one TLAS per frame or something ...
+	BufferCreateInfo scratch_info = {};
+	scratch_info.size = required_scratch_storage;
+	scratch_info.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+	scratch_info.domain = BufferDomain::LinkedDeviceHost;
+	auto instance_storage_scratch = device->create_buffer(scratch_info);
+	VkDeviceAddress va = instance_storage_scratch->get_device_address();
+
+	auto *upload_instances = static_cast<VkAccelerationStructureInstanceKHR *>(
+			device->map_host_buffer(*instance_storage_scratch, MEMORY_ACCESS_WRITE_BIT));
+
+	for (auto &instance : rtas_batch.instances)
+	{
+		if (instance.bda == 0)
+		{
+			*upload_instances++ = *instance.instance;
+			instance.bda = va;
+			va += sizeof(*instance.instance);
+		}
+	}
+
+	auto *addrs = reinterpret_cast<VkDeviceAddress *>(upload_instances);
+	for (auto &instance : rtas_batch.instances)
+	{
+		VK_ASSERT(instance.bda);
+		*addrs++ = instance.bda;
+	}
+
+	device->unmap_host_buffer(*instance_storage_scratch, MEMORY_ACCESS_WRITE_BIT);
+
+	for (size_t i = 0, n = rtas_batch.ranges.size(); i < n; i++)
+	{
+		auto &geom = rtas_batch.geometries_conv[i];
+		auto &range = rtas_batch.range_infos[i];
+		geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+		geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+
+		auto &inst = geom.geometry.instances;
+		inst.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+		inst.arrayOfPointers = VK_TRUE;
+		inst.data.deviceAddress = va + rtas_batch.ranges[i].start * sizeof(VkDeviceAddress);
+
+		// Rest is 0.
+		range.primitiveCount = rtas_batch.ranges[i].count;
+	}
+
+	table.vkCmdBuildAccelerationStructuresKHR(
+			cmd, rtas_batch.ranges.size(), rtas_batch.geom_info.data(), rtas_batch.range_info_ptrs.data());
+}
+
+void CommandBuffer::end_rtas_batch()
+{
+	VK_ASSERT(!framebuffer);
+	VK_ASSERT(rtas_batch.in_batch);
+	rtas_batch.in_batch = false;
+
+	if (!rtas_batch.ranges.empty())
+	{
+		if (!rtas_batch.geometries.empty())
+			build_blas_batch();
+		else
+			build_tlas_batch();
+
+		if (!rtas_batch.queries.empty())
+		{
+			// Unlike most queries, these have to be synchronized.
+			barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			        VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+					// COPY is maintenance1 and we don't need to rely on that.
+			        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+		}
+	}
+
+	for (auto &query : rtas_batch.queries)
+	{
+		table.vkCmdWriteAccelerationStructuresPropertiesKHR(
+				cmd, 1, &query.rtas, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+				query.pool, query.index);
+	}
+
+	rtas_batch.geometries.clear();
+	rtas_batch.instances.clear();
+	rtas_batch.ranges.clear();
+	rtas_batch.build_modes.clear();
+	rtas_batch.blas_modes.clear();
+	rtas_batch.queries.clear();
+}
+
+void CommandBuffer::compact_rtas(const Vulkan::RTAS &dst, const Vulkan::RTAS &src)
+{
+	VK_ASSERT(!framebuffer);
+	VK_ASSERT(!rtas_batch.in_batch);
+
+	VkCopyAccelerationStructureInfoKHR info = { VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR };
+	info.src = src.get_rtas();
+	info.dst = dst.get_rtas();
+	info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+	table.vkCmdCopyAccelerationStructureKHR(cmd, &info);
+}
+
+void CommandBuffer::write_compacted_rtas_size(const RTAS &rtas, const QueryPoolResult &query)
+{
+	VK_ASSERT(!framebuffer);
+	VK_ASSERT(rtas_batch.in_batch);
+	rtas_batch.queries.push_back({ rtas.get_rtas(), query.get_query_pool(), query.get_query_pool_index() });
+}
+
+void CommandBuffer::build_rtas(BuildMode mode, const RTAS &rtas, const TopRTASCreateInfo &info)
+{
+	VK_ASSERT(!framebuffer);
+	VK_ASSERT(rtas_batch.in_batch);
+
+	VK_ASSERT(rtas_batch.ranges.size() == rtas_batch.instances.size());
+	RTASBatch::Range new_range = { rtas.get_rtas(), mode == BuildMode::Update ? rtas.get_rtas() : VK_NULL_HANDLE,
+	                               rtas.get_scratch_size(mode),
+	                               rtas_batch.instances.size(), info.count };
+	rtas_batch.instances.insert(rtas_batch.instances.end(), info.instances, info.instances + info.count);
+	rtas_batch.ranges.push_back(new_range);
+	rtas_batch.build_modes.push_back(mode);
+}
+
+void CommandBuffer::build_rtas(BuildMode mode, const RTAS &rtas, const BottomRTASCreateInfo &info)
+{
+	VK_ASSERT(!framebuffer);
+	VK_ASSERT(rtas_batch.in_batch);
+	VK_ASSERT(mode == BuildMode::Build || info.mode == BLASMode::Skinned);
+
+	VK_ASSERT(rtas_batch.ranges.size() == rtas_batch.blas_modes.size());
+	RTASBatch::Range new_range = { rtas.get_rtas(), mode == BuildMode::Update ? rtas.get_rtas() : VK_NULL_HANDLE,
+								   rtas.get_scratch_size(mode),
+	                               rtas_batch.geometries.size(), info.count };
+	rtas_batch.ranges.push_back(new_range);
+	rtas_batch.geometries.insert(rtas_batch.geometries.end(), info.geometries, info.geometries + info.count);
+	rtas_batch.build_modes.push_back(mode);
+	rtas_batch.blas_modes.push_back(info.mode);
 }
 
 void CommandBuffer::clear_render_state()
@@ -3143,6 +3961,10 @@ void CommandBuffer::end_threaded_recording()
 
 void CommandBuffer::end()
 {
+	VK_ASSERT(!barrier_batch.active);
+	VK_ASSERT(!rtas_batch.in_batch);
+
+	// When called, we're holding a device submission lock.
 	end_threaded_recording();
 
 	if (vbo_block.is_mapped())
@@ -3153,6 +3975,14 @@ void CommandBuffer::end()
 		device->request_uniform_block_nolock(ubo_block, 0);
 	if (staging_block.is_mapped())
 		device->request_staging_block_nolock(staging_block, 0);
+	if (desc_buffer.get_size())
+		device->free_descriptor_buffer_allocation_nolock(desc_buffer);
+
+	if (rtas_batch.scratch)
+	{
+		rtas_batch.scratch->set_internal_sync_object();
+		rtas_batch.scratch.reset();
+	}
 }
 
 void CommandBuffer::insert_label(const char *name, const float *color)

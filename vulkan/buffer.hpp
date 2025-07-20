@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -39,6 +39,7 @@ enum class BufferDomain
 	CachedHost,
 	CachedCoherentHostPreferCoherent, // Aim for both cached and coherent, but prefer COHERENT
 	CachedCoherentHostPreferCached, // Aim for both cached and coherent, but prefer CACHED
+	UMACachedCoherentPreferDevice, // Aim for DEVICE | CACHED | COHERENT, but fallback to plain DEVICE if not supported.
 };
 
 enum BufferMiscFlagBits
@@ -53,7 +54,7 @@ struct BufferCreateInfo
 {
 	BufferDomain domain = BufferDomain::Device;
 	VkDeviceSize size = 0;
-	VkBufferUsageFlags usage = 0;
+	VkBufferUsageFlags2 usage = 0;
 	BufferMiscFlags misc = 0;
 	VkMemoryRequirements allocation_requirements = {};
 	ExternalHandle external;
@@ -137,7 +138,20 @@ public:
 
 	VkBufferView get_view() const
 	{
+		VK_ASSERT(view);
 		return view;
+	}
+
+	const CachedDescriptorPayload &get_uniform_payload() const
+	{
+		VK_ASSERT(desc_uniform && desc_uniform.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+		return desc_uniform;
+	}
+
+	const CachedDescriptorPayload &get_storage_payload() const
+	{
+		VK_ASSERT(desc_storage && desc_storage.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+		return desc_storage;
 	}
 
 	const BufferViewCreateInfo &get_create_info()
@@ -153,9 +167,15 @@ public:
 private:
 	friend class Util::ObjectPool<BufferView>;
 	BufferView(Device *device, VkBufferView view, const BufferViewCreateInfo &info);
+	BufferView(Device *device,
+	           CachedDescriptorPayload desc_uniform,
+	           CachedDescriptorPayload desc_storage,
+	           const BufferViewCreateInfo &info);
 
 	Device *device;
-	VkBufferView view;
+	VkBufferView view = VK_NULL_HANDLE;
+	CachedDescriptorPayload desc_uniform = {};
+	CachedDescriptorPayload desc_storage = {};
 	BufferViewCreateInfo info;
 };
 using BufferViewHandle = Util::IntrusivePtr<BufferView>;

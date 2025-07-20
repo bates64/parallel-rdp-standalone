@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -80,6 +80,7 @@ static const QueueIndices queue_flush_order[] = {
 Device::Device()
     : framebuffer_allocator(this)
     , transient_allocator(this)
+	, pipeline_binary_cache(this)
 #ifdef GRANITE_VULKAN_SYSTEM_HANDLES
 	, shader_manager(this)
 	, resource_manager(this)
@@ -235,7 +236,7 @@ void Device::add_wait_semaphore_nolock(QueueIndices physical_type, Semaphore sem
                                        VkPipelineStageFlags2 stages, bool flush)
 {
 	if (flush)
-		flush_frame(physical_type);
+		flush_frame_nolock(physical_type);
 	auto &data = queue_data[physical_type];
 
 #ifdef VULKAN_DEBUG
@@ -502,8 +503,6 @@ const PipelineLayout *Device::request_pipeline_layout(const CombinedResourceLayo
 	h.data(layout.spec_constant_mask, sizeof(layout.spec_constant_mask));
 	h.u32(layout.attribute_mask);
 	h.u32(layout.render_target_mask);
-	// Drivers with and without push descriptor support need to observe different hashes for Fossilize.
-	h.s32(int(ext.supports_push_descriptor && !workarounds.broken_push_descriptors));
 	for (unsigned set = 0; set < VULKAN_NUM_DESCRIPTOR_SETS; set++)
 	{
 		Util::for_each_bit(layout.sets[set].immutable_sampler_mask, [&](unsigned bit) {
@@ -539,18 +538,24 @@ DescriptorSetAllocator *Device::request_descriptor_set_allocator(const Descripto
 }
 
 const IndirectLayout *Device::request_indirect_layout(
-		const Vulkan::IndirectLayoutToken *tokens, uint32_t num_tokens, uint32_t stride)
+		const PipelineLayout *layout, const Vulkan::IndirectLayoutToken *tokens,
+		uint32_t num_tokens, uint32_t stride)
 {
 	Hasher h;
+
+	h.u64(layout ? layout->get_hash() : 0);
+
 	for (uint32_t i = 0; i < num_tokens; i++)
 		h.u32(Util::ecast(tokens[i].type));
 
 	for (uint32_t i = 0; i < num_tokens; i++)
 	{
-		h.u32(tokens[i].offset);
-		if (tokens[i].type == IndirectLayoutToken::Type::PushConstant)
+		if (tokens[i].type != IndirectLayoutToken::Type::SequenceCount)
+			h.u32(tokens[i].offset);
+
+		if (tokens[i].type == IndirectLayoutToken::Type::PushConstant ||
+		    tokens[i].type == IndirectLayoutToken::Type::SequenceCount)
 		{
-			h.u64(tokens[i].data.push.layout->get_hash());
 			h.u32(tokens[i].data.push.offset);
 			h.u32(tokens[i].data.push.range);
 		}
@@ -566,7 +571,7 @@ const IndirectLayout *Device::request_indirect_layout(
 	LOCK_CACHE();
 	auto *ret = indirect_layouts.find(hash);
 	if (!ret)
-		ret = indirect_layouts.emplace_yield(hash, this, tokens, num_tokens, stride);
+		ret = indirect_layouts.emplace_yield(hash, this, layout, tokens, num_tokens, stride);
 	return ret;
 }
 
@@ -593,6 +598,7 @@ void Device::merge_combined_resource_layout(CombinedResourceLayout &layout, cons
 			layout.sets[set].storage_image_mask |= shader_layout.sets[set].storage_image_mask;
 			layout.sets[set].uniform_buffer_mask |= shader_layout.sets[set].uniform_buffer_mask;
 			layout.sets[set].storage_buffer_mask |= shader_layout.sets[set].storage_buffer_mask;
+			layout.sets[set].rtas_mask |= shader_layout.sets[set].rtas_mask;
 			layout.sets[set].sampled_texel_buffer_mask |= shader_layout.sets[set].sampled_texel_buffer_mask;
 			layout.sets[set].storage_texel_buffer_mask |= shader_layout.sets[set].storage_texel_buffer_mask;
 			layout.sets[set].input_attachment_mask |= shader_layout.sets[set].input_attachment_mask;
@@ -605,6 +611,7 @@ void Device::merge_combined_resource_layout(CombinedResourceLayout &layout, cons
 					shader_layout.sets[set].storage_image_mask |
 					shader_layout.sets[set].uniform_buffer_mask|
 					shader_layout.sets[set].storage_buffer_mask |
+					shader_layout.sets[set].rtas_mask |
 					shader_layout.sets[set].sampled_texel_buffer_mask |
 					shader_layout.sets[set].storage_texel_buffer_mask |
 					shader_layout.sets[set].input_attachment_mask |
@@ -710,8 +717,11 @@ void Device::bake_program(Program &program, const ImmutableSamplerBank *sampler_
 	program.set_pipeline_layout(request_pipeline_layout(layout, &ext_immutable_samplers));
 }
 
-bool Device::init_pipeline_cache(const uint8_t *data, size_t size)
+bool Device::init_pipeline_cache(const uint8_t *data, size_t size, bool persistent_mapping)
 {
+	if (ext.pipeline_binary_features.pipelineBinaries)
+		return pipeline_binary_cache.init_from_payload(data, size, persistent_mapping);
+
 	static const auto uuid_size = sizeof(gpu_props.pipelineCacheUUID);
 	static const auto hash_size = sizeof(Util::Hash);
 
@@ -746,10 +756,10 @@ bool Device::init_pipeline_cache(const uint8_t *data, size_t size)
 		}
 	}
 
-	if (pipeline_cache != VK_NULL_HANDLE)
-		table->vkDestroyPipelineCache(device, pipeline_cache, nullptr);
-	pipeline_cache = VK_NULL_HANDLE;
-	return table->vkCreatePipelineCache(device, &info, nullptr, &pipeline_cache) == VK_SUCCESS;
+	if (legacy_pipeline_cache != VK_NULL_HANDLE)
+		table->vkDestroyPipelineCache(device, legacy_pipeline_cache, nullptr);
+	legacy_pipeline_cache = VK_NULL_HANDLE;
+	return table->vkCreatePipelineCache(device, &info, nullptr, &legacy_pipeline_cache) == VK_SUCCESS;
 }
 
 void Device::init_pipeline_cache()
@@ -760,10 +770,16 @@ void Device::init_pipeline_cache()
 	auto file = system_handles.filesystem->open_readonly_mapping("cache://pipeline_cache.bin");
 	if (file)
 	{
+		if (ext.pipeline_binary_features.pipelineBinaries)
+			persistent_pipeline_cache = file;
+
 		auto size = file->get_size();
 		auto *mapped = file->data<uint8_t>();
-		if (mapped && !init_pipeline_cache(mapped, size))
+		if (mapped && !init_pipeline_cache(mapped, size, bool(persistent_pipeline_cache)))
+		{
 			LOGE("Failed to initialize pipeline cache.\n");
+			persistent_pipeline_cache.reset();
+		}
 	}
 	else if (!init_pipeline_cache(nullptr, 0))
 		LOGE("Failed to initialize pipeline cache.\n");
@@ -772,13 +788,13 @@ void Device::init_pipeline_cache()
 
 size_t Device::get_pipeline_cache_size()
 {
-	if (pipeline_cache == VK_NULL_HANDLE)
-		return 0;
+	if (legacy_pipeline_cache == VK_NULL_HANDLE)
+		return pipeline_binary_cache.get_serialized_size();
 
 	static const auto uuid_size = sizeof(gpu_props.pipelineCacheUUID);
 	static const auto hash_size = sizeof(Util::Hash);
 	size_t size = 0;
-	if (table->vkGetPipelineCacheData(device, pipeline_cache, &size, nullptr) != VK_SUCCESS)
+	if (table->vkGetPipelineCacheData(device, legacy_pipeline_cache, &size, nullptr) != VK_SUCCESS)
 	{
 		LOGE("Failed to get pipeline cache data.\n");
 		return 0;
@@ -789,8 +805,8 @@ size_t Device::get_pipeline_cache_size()
 
 bool Device::get_pipeline_cache_data(uint8_t *data, size_t size)
 {
-	if (pipeline_cache == VK_NULL_HANDLE)
-		return false;
+	if (legacy_pipeline_cache == VK_NULL_HANDLE)
+		return pipeline_binary_cache.serialize(data, size);
 
 	static const auto uuid_size = sizeof(gpu_props.pipelineCacheUUID);
 	static const auto hash_size = sizeof(Util::Hash);
@@ -803,7 +819,7 @@ bool Device::get_pipeline_cache_data(uint8_t *data, size_t size)
 	memcpy(data, gpu_props.pipelineCacheUUID, uuid_size);
 	data = hash_data + hash_size;
 
-	if (table->vkGetPipelineCacheData(device, pipeline_cache, &size, data) != VK_SUCCESS)
+	if (table->vkGetPipelineCacheData(device, legacy_pipeline_cache, &size, data) != VK_SUCCESS)
 	{
 		LOGE("Failed to get pipeline cache data.\n");
 		return false;
@@ -822,6 +838,14 @@ void Device::flush_pipeline_cache()
 #ifdef GRANITE_VULKAN_SYSTEM_HANDLES
 	if (!system_handles.filesystem)
 		return;
+
+	if (ext.pipeline_binary_features.pipelineBinaries &&
+	    !pipeline_binary_cache.has_new_binary_entries() &&
+	    persistent_pipeline_cache)
+	{
+		LOGI("No new pipelines have been observed, skipping serialize.\n");
+		return;
+	}
 
 	size_t size = get_pipeline_cache_size();
 	if (!size)
@@ -844,6 +868,8 @@ void Device::flush_pipeline_cache()
 		LOGE("Failed to get pipeline cache data.\n");
 		return;
 	}
+
+	persistent_pipeline_cache.reset();
 #endif
 }
 
@@ -855,9 +881,6 @@ void Device::init_workarounds()
 	// Events are not supported in MoltenVK.
 	// TODO: Use VK_KHR_portability_subset to determine this.
 	workarounds.emulate_event_as_pipeline_barrier = true;
-	// MoltenVK is broken with push descriptor templates.
-	// KhronosGroup/MoltenVK issue 2323.
-	workarounds.broken_push_descriptors = true;
 	LOGW("Emulating events as pipeline barriers on Metal emulation.\n");
 	LOGW("Disabling push descriptors on Metal emulation.\n");
 #else
@@ -906,12 +929,6 @@ void Device::init_workarounds()
 		// Avoids having to add workaround path to events as well, just fallback to plain barriers.
 		workarounds.emulate_event_as_pipeline_barrier = true;
 	}
-
-	// I cannot reproduce this myself, but there are several users experiencing GPU hangs with push descriptors
-	// on AMD drivers (not RADV), so :shrug:.
-	// https://github.com/simple64/simple64/issues/449
-	if (ext.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE || ext.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY)
-		workarounds.broken_push_descriptors = true;
 #endif
 
 	if (ext.supports_tooling_info && vkGetPhysicalDeviceToolPropertiesEXT)
@@ -963,12 +980,8 @@ void Device::set_context(const Context &context)
 	system_handles = context.get_system_handles();
 
 	init_workarounds();
-
-	init_stock_samplers();
 	init_pipeline_cache();
-
 	init_timeline_semaphores();
-
 	init_frame_contexts(2); // By default, regular double buffer between CPU and GPU.
 
 	managers.memory.init(this);
@@ -989,6 +1002,11 @@ void Device::set_context(const Context &context)
 	managers.ibo.set_max_retained_blocks(256);
 	managers.ubo.set_max_retained_blocks(64);
 	managers.staging.set_max_retained_blocks(32);
+
+	if (ext.supports_descriptor_buffer)
+		managers.descriptor_buffer.init(this);
+
+	init_stock_samplers();
 
 	for (int i = 0; i < QUEUE_INDEX_COUNT; i++)
 	{
@@ -1247,6 +1265,58 @@ void Device::submit(CommandBufferHandle &cmd, Fence *fence, unsigned semaphore_c
 	submit_nolock(std::move(cmd), fence, semaphore_count, semaphores);
 }
 
+void Device::submit_and_sync_to_queues(CommandBufferHandle &cmd, uint32_t sync_to_queues)
+{
+	LOCK();
+
+	auto type = cmd->get_command_buffer_type();
+	auto physical_type = get_physical_queue_type(type);
+	auto &data = queue_data[physical_type];
+
+	// Resolve obvious cycles.
+	uint32_t cycle_queues = queue_data[physical_type].has_incoming_queue_dependencies & sync_to_queues;
+	Util::for_each_bit(cycle_queues, [&](unsigned bit) {
+		flush_frame_nolock(QueueIndices(bit));
+	});
+
+	submit_nolock(std::move(cmd), nullptr, 0, nullptr);
+
+	// Avoid self-sync which causes a loop.
+	sync_to_queues &= ~(1u << physical_type);
+	data.implicit_sync_to_queues |= sync_to_queues;
+	Util::for_each_bit(sync_to_queues, [&](unsigned bit) {
+		queue_data[QueueIndices(bit)].has_incoming_queue_dependencies |= 1u << physical_type;
+	});
+
+	// This is only used internally, and we should never introduce cycles on our own.
+	// Verify that there is a flush path for the dependees which does not cause cycles.
+
+	// Disable checks for now, it has bugs.
+#if defined(VULKAN_DEBUG) && 0
+	uint32_t executing_queues = sync_to_queues;
+	uint32_t new_executing_queues = executing_queues;
+
+	while (new_executing_queues != 0)
+	{
+		auto tmp_queues = new_executing_queues;
+		new_executing_queues = 0;
+		Util::for_each_bit(tmp_queues, [&](unsigned i) {
+			if ((executing_queues & queue_data[i].has_incoming_queue_dependencies) != 0)
+			{
+				LOGE("Found cycle in internal staging commands.\n");
+				abort();
+			}
+			else
+			{
+				new_executing_queues |= queue_data[i].has_incoming_queue_dependencies;
+			}
+		});
+
+		executing_queues |= new_executing_queues;
+	}
+#endif
+}
+
 void Device::submit_discard_nolock(CommandBufferHandle &cmd)
 {
 #ifdef VULKAN_DEBUG
@@ -1255,7 +1325,11 @@ void Device::submit_discard_nolock(CommandBufferHandle &cmd)
 	pool.signal_submitted(cmd->get_command_buffer());
 #endif
 
-	cmd->end();
+	{
+		LOCK();
+		cmd->end();
+	}
+
 	cmd.reset();
 	decrement_frame_counter_nolock();
 }
@@ -1373,7 +1447,7 @@ void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence
 
 	// Add external wait semaphores.
 	Helper::WaitSemaphores wait_semaphores;
-	Helper::BatchComposer composer;
+	Helper::BatchComposer composer(get_device_features().supports_low_latency2_nv ? wsi.low_latency.present_id : 0);
 	collect_wait_semaphores(data, wait_semaphores);
 	composer.add_wait_submissions(wait_semaphores);
 
@@ -1399,6 +1473,8 @@ void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence
 	auto end_ts = write_calibrated_timestamp_nolock();
 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
 
+	emit_implicit_sync_to_queues(physical_type);
+
 	if (result != VK_SUCCESS)
 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
 
@@ -1410,16 +1486,6 @@ Fence Device::request_legacy_fence()
 {
 	VkFence fence = managers.fence.request_cleared_fence();
 	return Fence(handle_pool.fences.allocate(this, fence));
-}
-
-void Device::submit_staging(CommandBufferHandle &cmd, bool flush)
-{
-	Semaphore semaphores[2];
-	submit_nolock(cmd, nullptr, 2, semaphores);
-	semaphores[0]->set_internal_sync_object();
-	semaphores[1]->set_internal_sync_object();
-	add_wait_semaphore_nolock(QUEUE_INDEX_GRAPHICS, semaphores[0], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, flush);
-	add_wait_semaphore_nolock(QUEUE_INDEX_COMPUTE, semaphores[1], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, flush);
 }
 
 void Device::collect_wait_semaphores(QueueData &data, Helper::WaitSemaphores &sem)
@@ -1455,7 +1521,8 @@ void Device::collect_wait_semaphores(QueueData &data, Helper::WaitSemaphores &se
 	data.wait_semaphores.clear();
 }
 
-Helper::BatchComposer::BatchComposer()
+Helper::BatchComposer::BatchComposer(uint64_t present_id_nv_)
+	: present_id_nv(present_id_nv_)
 {
 	submits.emplace_back();
 }
@@ -1484,6 +1551,9 @@ void Helper::BatchComposer::add_wait_submissions(WaitSemaphores &sem)
 SmallVector<VkSubmitInfo2, Helper::BatchComposer::MaxSubmissions> &
 Helper::BatchComposer::bake(int profiling_iteration)
 {
+	if (present_id_nv)
+		present_ids_nv.resize(submits.size());
+
 	for (size_t i = 0, n = submits.size(); i < n; i++)
 	{
 		auto &submit = submits[i];
@@ -1495,6 +1565,14 @@ Helper::BatchComposer::bake(int profiling_iteration)
 		submit.pSignalSemaphoreInfos = signals[i].data();
 		submit.waitSemaphoreInfoCount = uint32_t(waits[i].size());
 		submit.pWaitSemaphoreInfos = waits[i].data();
+
+		if (present_id_nv)
+		{
+			present_ids_nv[i].sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
+			present_ids_nv[i].presentID = present_id_nv;
+			present_ids_nv[i].pNext = submit.pNext;
+			submit.pNext = &present_ids_nv[i];
+		}
 
 		if (profiling_iteration >= 0)
 		{
@@ -1564,6 +1642,46 @@ void Helper::BatchComposer::add_wait_semaphore(VkSemaphore sem, VkPipelineStageF
 	info.stageMask = stage;
 	info.value = 0;
 	waits[submit_index].push_back(info);
+}
+
+void Device::emit_implicit_sync_to_queues(QueueIndices physical_type)
+{
+	auto &data = queue_data[physical_type];
+	auto sync_to_queues = data.implicit_sync_to_queues;
+	// Clear this early to avoid infinite recursion.
+	data.implicit_sync_to_queues = 0;
+
+	if (ext.vk12_features.timelineSemaphore)
+	{
+		Util::for_each_bit(sync_to_queues, [&](unsigned bit)
+		{
+			auto queue_index = QueueIndices(bit);
+			auto sem = Semaphore(
+					handle_pool.semaphores.allocate(this, data.current_timeline, data.timeline_semaphore, false));
+			sem->signal_external();
+
+			// Ensure that all pending command buffers observe the wait since we have deferred adding the signal.
+			auto &dependee = queue_data[queue_index];
+			dependee.wait_semaphores.push_back(std::move(sem));
+			dependee.wait_stages.push_back(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+			dependee.has_incoming_queue_dependencies &= ~(1u << physical_type);
+		});
+	}
+	else
+	{
+		Util::for_each_bit(sync_to_queues, [&](unsigned bit)
+		{
+			auto sem = request_legacy_semaphore();
+			submit_empty_inner(physical_type, nullptr, sem.get(), 0, nullptr);
+
+			auto queue_index = QueueIndices(bit);
+
+			// Ensure that all pending command buffers observe the wait since we have deferred adding the signal.
+			queue_data[queue_index].wait_semaphores.push_back(std::move(sem));
+			queue_data[queue_index].wait_stages.push_back(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+			queue_data[queue_index].has_incoming_queue_dependencies &= ~(1u << physical_type);
+		});
+	}
 }
 
 void Device::emit_queue_signals(Helper::BatchComposer &composer,
@@ -1723,13 +1841,30 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
                           unsigned semaphore_count, Semaphore *semaphores, int profiling_iteration)
 {
 	auto &data = queue_data[physical_type];
+	Util::for_each_bit(data.has_incoming_queue_dependencies, [&](unsigned bits) {
+		VK_ASSERT(physical_type != bits);
+		submit_queue(QueueIndices(bits), nullptr);
+	});
+	VK_ASSERT(data.has_incoming_queue_dependencies == 0);
+
 	auto &submissions = frame().submissions[physical_type];
 
 	if (submissions.empty())
 	{
-		if (fence || semaphore_count || external_semaphore)
+		if (fence || semaphore_count || external_semaphore || data.implicit_sync_to_queues || !data.wait_semaphores.empty())
 			submit_empty_inner(physical_type, fence, external_semaphore, semaphore_count, semaphores);
 		return;
+	}
+
+	if (get_device_features().supports_low_latency2_nv &&
+	    wsi.low_latency.need_submit_begin_marker &&
+	    wsi.low_latency.present_id &&
+	    wsi.low_latency.swapchain)
+	{
+		VkSetLatencyMarkerInfoNV marker_info = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+		marker_info.presentID = wsi.low_latency.present_id;
+		table->vkSetLatencyMarkerNV(device, wsi.low_latency.swapchain, &marker_info);
+		wsi.low_latency.need_submit_begin_marker = false;
 	}
 
 	VkSemaphore timeline_semaphore = data.timeline_semaphore;
@@ -1738,7 +1873,7 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
 	VkQueue queue = queue_info.queues[physical_type];
 	frame().timeline_fences[physical_type] = data.current_timeline;
 
-	Helper::BatchComposer composer;
+	Helper::BatchComposer composer(get_device_features().supports_low_latency2_nv ? wsi.low_latency.present_id : 0);
 	Helper::WaitSemaphores wait_semaphores;
 	collect_wait_semaphores(data, wait_semaphores);
 
@@ -1817,11 +1952,13 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
 	submissions.clear();
 
+	emit_implicit_sync_to_queues(physical_type);
+
 	if (!ext.vk12_features.timelineSemaphore)
 		data.need_fence = true;
 }
 
-void Device::flush_frame(QueueIndices physical_type)
+void Device::flush_frame_nolock(QueueIndices physical_type)
 {
 	if (queue_info.queues[physical_type] != VK_NULL_HANDLE)
 		submit_queue(physical_type, nullptr);
@@ -1835,6 +1972,11 @@ void Device::end_frame_context()
 
 void Device::end_frame_nolock()
 {
+	// Flushing one queue may require flushes on other queues.
+	// Make sure everything is resolved before we check for fences.
+	// This is mostly unnecessary with timeline semaphores.
+	flush_frame_nolock();
+
 	// Make sure we have a fence which covers all submissions in the frame.
 	for (auto &i : queue_flush_order)
 	{
@@ -1847,6 +1989,8 @@ void Device::end_frame_nolock()
 			if (fence.fence != VK_NULL_HANDLE)
 				frame().wait_and_recycle_fences.push_back(fence.fence);
 			queue_data[i].need_fence = false;
+
+			VK_ASSERT(queue_data[i].wait_semaphores.empty());
 		}
 	}
 }
@@ -1860,7 +2004,7 @@ void Device::flush_frame()
 void Device::flush_frame_nolock()
 {
 	for (auto &i : queue_flush_order)
-		flush_frame(i);
+		flush_frame_nolock(i);
 }
 
 PerformanceQueryPool &Device::get_performance_query_pool(QueueIndices physical_index)
@@ -1910,7 +2054,7 @@ CommandBufferHandle Device::request_command_buffer_nolock(unsigned thread_index,
 	info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	table->vkBeginCommandBuffer(cmd, &info);
 	add_frame_counter_nolock();
-	CommandBufferHandle handle(handle_pool.command_buffers.allocate(this, cmd, pipeline_cache, type));
+	CommandBufferHandle handle(handle_pool.command_buffers.allocate(this, cmd, legacy_pipeline_cache, type));
 	handle->set_thread_index(thread_index);
 
 	if (profiled)
@@ -1960,7 +2104,7 @@ CommandBufferHandle Device::request_secondary_command_buffer_for_thread(unsigned
 
 	table->vkBeginCommandBuffer(cmd, &info);
 	add_frame_counter_nolock();
-	CommandBufferHandle handle(handle_pool.command_buffers.allocate(this, cmd, pipeline_cache, type));
+	CommandBufferHandle handle(handle_pool.command_buffers.allocate(this, cmd, legacy_pipeline_cache, type));
 	handle->set_thread_index(thread_index);
 	handle->set_is_secondary();
 	return handle;
@@ -1977,6 +2121,14 @@ void Device::set_acquire_semaphore(unsigned index, Semaphore acquire)
 		wsi.acquire->set_internal_sync_object();
 		VK_ASSERT(wsi.acquire->is_signalled());
 	}
+}
+
+void Device::set_present_id(VkSwapchainKHR swapchain, uint64_t present_id)
+{
+	if (wsi.low_latency.present_id != present_id)
+		wsi.low_latency.need_submit_begin_marker = true;
+	wsi.low_latency.swapchain = swapchain;
+	wsi.low_latency.present_id = present_id;
 }
 
 Semaphore Device::consume_release_semaphore()
@@ -2013,16 +2165,11 @@ Device::~Device()
 	wsi.acquire.reset();
 	wsi.release.reset();
 	wsi.swapchain.clear();
+	managers.descriptor_buffer.teardown();
 
 	wait_idle();
 
 	managers.timestamps.log_simple();
-
-	if (pipeline_cache != VK_NULL_HANDLE)
-	{
-		flush_pipeline_cache();
-		table->vkDestroyPipelineCache(device, pipeline_cache, nullptr);
-	}
 
 #ifdef GRANITE_VULKAN_SYSTEM_HANDLES
 	flush_shader_manager_cache();
@@ -2031,6 +2178,10 @@ Device::~Device()
 #ifdef GRANITE_VULKAN_FOSSILIZE
 	flush_pipeline_state();
 #endif
+
+	if (legacy_pipeline_cache != VK_NULL_HANDLE || ext.pipeline_binary_features.pipelineBinaries)
+		flush_pipeline_cache();
+	table->vkDestroyPipelineCache(device, legacy_pipeline_cache, nullptr);
 
 	framebuffer_allocator.clear();
 	transient_allocator.clear();
@@ -2122,7 +2273,7 @@ ImageHandle Device::wrap_image(const ImageCreateInfo &info, VkImage image)
 }
 
 void Device::init_swapchain(const std::vector<VkImage> &swapchain_images, unsigned width, unsigned height, VkFormat format,
-                            VkSurfaceTransformFlagBitsKHR transform, VkImageUsageFlags usage)
+                            VkSurfaceTransformFlagBitsKHR transform, VkImageUsageFlags usage, VkImageLayout layout)
 {
 	DRAIN_FRAME_LOCK();
 	wsi.swapchain.clear();
@@ -2159,7 +2310,7 @@ void Device::init_swapchain(const std::vector<VkImage> &swapchain_images, unsign
 		backbuffer->set_surface_transform(transform);
 		wsi.swapchain.push_back(backbuffer);
 		set_name(*backbuffer, "backbuffer");
-		backbuffer->set_swapchain_layout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+		backbuffer->set_swapchain_layout(layout);
 	}
 }
 
@@ -2168,7 +2319,8 @@ Device::PerFrame::PerFrame(Device *device_, unsigned frame_index_)
     , frame_index(frame_index_)
     , table(device_->get_device_table())
     , managers(device_->managers)
-    , query_pool(device_)
+    , query_pool_ts(device_, VK_QUERY_TYPE_TIMESTAMP)
+	, query_pool_rtas(device_, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
 {
 	unsigned count = device_->num_thread_indices;
 	for (int i = 0; i < QUEUE_INDEX_COUNT; i++)
@@ -2205,6 +2357,18 @@ void Device::destroy_buffer(VkBuffer buffer)
 {
 	LOCK();
 	destroy_buffer_nolock(buffer);
+}
+
+void Device::destroy_rtas(VkAccelerationStructureKHR rtas)
+{
+	LOCK();
+	destroy_rtas_nolock(rtas);
+}
+
+void Device::destroy_indirect_execution_set(VkIndirectExecutionSetEXT exec_set)
+{
+	LOCK();
+	destroy_indirect_execution_set_nolock(exec_set);
 }
 
 void Device::destroy_descriptor_pool(VkDescriptorPool desc_pool)
@@ -2273,6 +2437,18 @@ void Device::destroy_image_view(VkImageView view)
 	destroy_image_view_nolock(view);
 }
 
+void Device::free_descriptor_buffer_allocation(const DescriptorBufferAllocation &alloc)
+{
+	LOCK();
+	free_descriptor_buffer_allocation_nolock(alloc);
+}
+
+void Device::free_cached_descriptor_payload(const CachedDescriptorPayload &payload)
+{
+	LOCK();
+	free_cached_descriptor_payload_nolock(payload);
+}
+
 void Device::destroy_image_view_nolock(VkImageView view)
 {
 	VK_ASSERT(!exists(frame().destroyed_image_views, view));
@@ -2320,6 +2496,16 @@ void Device::reset_fence_nolock(VkFence fence, bool observed_wait)
 		frame().wait_and_recycle_fences.push_back(fence);
 }
 
+void Device::free_descriptor_buffer_allocation_nolock(const DescriptorBufferAllocation &alloc)
+{
+	frame().descriptor_buffer_allocs.push_back(alloc);
+}
+
+void Device::free_cached_descriptor_payload_nolock(const CachedDescriptorPayload &payload)
+{
+	frame().cached_descriptor_payloads.push_back(payload);
+}
+
 PipelineEvent Device::request_pipeline_event()
 {
 	return PipelineEvent(handle_pool.events.allocate(this, managers.event.request_cleared_event()));
@@ -2335,6 +2521,18 @@ void Device::destroy_buffer_nolock(VkBuffer buffer)
 {
 	VK_ASSERT(!exists(frame().destroyed_buffers, buffer));
 	frame().destroyed_buffers.push_back(buffer);
+}
+
+void Device::destroy_rtas_nolock(VkAccelerationStructureKHR rtas)
+{
+	VK_ASSERT(!exists(frame().destroyed_rtas, rtas));
+	frame().destroyed_rtas.push_back(rtas);
+}
+
+void Device::destroy_indirect_execution_set_nolock(VkIndirectExecutionSetEXT exec_set)
+{
+	VK_ASSERT(!exists(frame().destroyed_execution_sets, exec_set));
+	frame().destroyed_execution_sets.push_back(exec_set);
 }
 
 void Device::destroy_descriptor_pool_nolock(VkDescriptorPool desc_pool)
@@ -2353,17 +2551,6 @@ void Device::destroy_framebuffer_nolock(VkFramebuffer framebuffer)
 {
 	VK_ASSERT(!exists(frame().destroyed_framebuffers, framebuffer));
 	frame().destroyed_framebuffers.push_back(framebuffer);
-}
-
-void Device::clear_wait_semaphores()
-{
-	for (auto &data : queue_data)
-	{
-		for (auto &sem : data.wait_semaphores)
-			table->vkDestroySemaphore(device, sem->consume(), nullptr);
-		data.wait_semaphores.clear();
-		data.wait_stages.clear();
-	}
 }
 
 void Device::wait_idle()
@@ -2388,8 +2575,6 @@ void Device::wait_idle_nolock()
 			queue_unlock_callback();
 	}
 
-	clear_wait_semaphores();
-
 	// Free memory for buffer pools.
 	managers.vbo.reset();
 	managers.ubo.reset();
@@ -2406,10 +2591,13 @@ void Device::wait_idle_nolock()
 	framebuffer_allocator.clear();
 	transient_allocator.clear();
 
-	for (auto &allocator : descriptor_set_allocators.get_read_only())
-		allocator.clear();
-	for (auto &allocator : descriptor_set_allocators.get_read_write())
-		allocator.clear();
+	if (!ext.supports_descriptor_buffer)
+	{
+		for (auto &allocator: descriptor_set_allocators.get_read_only())
+			allocator.clear();
+		for (auto &allocator: descriptor_set_allocators.get_read_write())
+			allocator.clear();
+	}
 
 	for (auto &frame : per_frame)
 	{
@@ -2464,6 +2652,17 @@ void Device::next_frame_context_in_async_thread()
 		next_frame_context();
 }
 
+bool Device::next_frame_context_is_non_blocking()
+{
+	DRAIN_FRAME_LOCK();
+
+	uint32_t next_context = frame_context_index + 1;
+	if (next_context >= per_frame.size())
+		next_context = 0;
+
+	return per_frame[next_context]->wait(0);
+}
+
 void Device::next_frame_context()
 {
 	DRAIN_FRAME_LOCK();
@@ -2481,10 +2680,13 @@ void Device::next_frame_context()
 	framebuffer_allocator.begin_frame();
 	transient_allocator.begin_frame();
 
-	for (auto &allocator : descriptor_set_allocators.get_read_only())
-		allocator.begin_frame();
-	for (auto &allocator : descriptor_set_allocators.get_read_write())
-		allocator.begin_frame();
+	if (!ext.supports_descriptor_buffer)
+	{
+		for (auto &allocator: descriptor_set_allocators.get_read_only())
+			allocator.begin_frame();
+		for (auto &allocator: descriptor_set_allocators.get_read_write())
+			allocator.begin_frame();
+	}
 
 	VK_ASSERT(!per_frame.empty());
 	frame_context_index++;
@@ -2506,7 +2708,7 @@ QueryPoolHandle Device::write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlag
 
 QueryPoolHandle Device::write_timestamp_nolock(VkCommandBuffer cmd, VkPipelineStageFlags2 stage)
 {
-	return frame().query_pool.write_timestamp(cmd, stage);
+	return frame().query_pool_ts.write_timestamp(cmd, stage);
 }
 
 QueryPoolHandle Device::write_calibrated_timestamp()
@@ -2520,8 +2722,9 @@ QueryPoolHandle Device::write_calibrated_timestamp_nolock()
 	if (!system_handles.timeline_trace_file)
 		return {};
 
-	auto handle = QueryPoolHandle(handle_pool.query.allocate(this, false));
-	handle->signal_timestamp_ticks(get_current_time_nsecs());
+	auto handle = QueryPoolHandle(handle_pool.query.allocate(
+			this, false, VK_QUERY_TYPE_TIMESTAMP, VK_NULL_HANDLE, 0));
+	handle->signal_value(get_current_time_nsecs());
 	return handle;
 }
 
@@ -2558,15 +2761,15 @@ void Device::init_calibrated_timestamps()
 	}
 
 	uint32_t count;
-	vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(gpu, &count, nullptr);
+	vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(gpu, &count, nullptr);
 	std::vector<VkTimeDomainEXT> domains(count);
-	if (vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(gpu, &count, domains.data()) != VK_SUCCESS)
+	if (vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(gpu, &count, domains.data()) != VK_SUCCESS)
 		return;
 
 	bool supports_device_domain = false;
 	for (auto &domain : domains)
 	{
-		if (domain == VK_TIME_DOMAIN_DEVICE_EXT)
+		if (domain == VK_TIME_DOMAIN_DEVICE_KHR)
 		{
 			supports_device_domain = true;
 			break;
@@ -2579,11 +2782,11 @@ void Device::init_calibrated_timestamps()
 	for (auto &domain : domains)
 	{
 #ifdef _WIN32
-		const auto supported_domain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+		const auto supported_domain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
 #elif defined(ANDROID)
-		const auto supported_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT;
+		const auto supported_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
 #else
-		const auto supported_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT;
+		const auto supported_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR;
 #endif
 		if (domain == supported_domain)
 		{
@@ -2592,7 +2795,7 @@ void Device::init_calibrated_timestamps()
 		}
 	}
 
-	if (calibrated_time_domain == VK_TIME_DOMAIN_DEVICE_EXT)
+	if (calibrated_time_domain == VK_TIME_DOMAIN_DEVICE_KHR)
 	{
 		LOGE("Could not find a suitable time domain for calibrated timestamps.\n");
 		return;
@@ -2601,25 +2804,25 @@ void Device::init_calibrated_timestamps()
 	if (!resample_calibrated_timestamps())
 	{
 		LOGE("Failed to get calibrated timestamps.\n");
-		calibrated_time_domain = VK_TIME_DOMAIN_DEVICE_EXT;
+		calibrated_time_domain = VK_TIME_DOMAIN_DEVICE_KHR;
 		return;
 	}
 }
 
 bool Device::resample_calibrated_timestamps()
 {
-	VkCalibratedTimestampInfoEXT infos[2] = {};
-	infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
-	infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+	VkCalibratedTimestampInfoKHR infos[2] = {};
+	infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+	infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
 	infos[0].timeDomain = calibrated_time_domain;
-	infos[1].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+	infos[1].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
 	uint64_t timestamps[2] = {};
 	uint64_t max_deviation;
 
-	if (table->vkGetCalibratedTimestampsEXT(device, 2, infos, timestamps, &max_deviation) != VK_SUCCESS)
+	if (table->vkGetCalibratedTimestampsKHR(device, 2, infos, timestamps, &max_deviation) != VK_SUCCESS)
 	{
 		LOGE("Failed to get calibrated timestamps.\n");
-		calibrated_time_domain = VK_TIME_DOMAIN_DEVICE_EXT;
+		calibrated_time_domain = VK_TIME_DOMAIN_DEVICE_KHR;
 		return false;
 	}
 
@@ -2693,15 +2896,11 @@ void Device::PerFrame::trim_command_pools()
 			pool.trim();
 }
 
-void Device::PerFrame::begin()
+bool Device::PerFrame::wait(uint64_t timeout)
 {
 	VkDevice vkdevice = device.get_device();
-
-	Vulkan::QueryPoolHandle wait_fence_ts;
-	if (!in_destructor)
-		wait_fence_ts = device.write_calibrated_timestamp_nolock();
-
 	bool has_timeline = true;
+
 	for (auto &sem : timeline_semaphores)
 	{
 		if (sem == VK_NULL_HANDLE)
@@ -2730,25 +2929,41 @@ void Device::PerFrame::begin()
 		{
 			info.pSemaphores = sems;
 			info.pValues = values;
-			table.vkWaitSemaphores(vkdevice, &info, UINT64_MAX);
+			if (table.vkWaitSemaphores(vkdevice, &info, timeout) != VK_SUCCESS)
+				return false;
 		}
 	}
 
 	// If we're using timeline semaphores, these paths should never be hit (or only for swapchain maintenance1).
 	if (!wait_and_recycle_fences.empty())
 	{
-		table.vkWaitForFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data(), VK_TRUE, UINT64_MAX);
+		if (table.vkWaitForFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data(), VK_TRUE, timeout) != VK_SUCCESS)
+			return false;
 		table.vkResetFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data());
 		for (auto &fence : wait_and_recycle_fences)
 			managers.fence.recycle_fence(fence);
 		wait_and_recycle_fences.clear();
 	}
 
+	return true;
+}
+
+void Device::PerFrame::begin()
+{
+	VkDevice vkdevice = device.get_device();
+
+	Vulkan::QueryPoolHandle wait_fence_ts;
+	if (!in_destructor)
+		wait_fence_ts = device.write_calibrated_timestamp_nolock();
+
+	wait(UINT64_MAX);
+
 	for (auto &cmd_pool : cmd_pools)
 		for (auto &pool : cmd_pool)
 			pool.begin();
 
-	query_pool.begin();
+	query_pool_ts.begin();
+	query_pool_rtas.begin();
 
 	for (auto &channel : debug_channels)
 		device.parse_debug_channel(channel);
@@ -2779,16 +2994,23 @@ void Device::PerFrame::begin()
 		table.vkDestroyBufferView(vkdevice, view, nullptr);
 	for (auto &image : destroyed_images)
 		table.vkDestroyImage(vkdevice, image, nullptr);
+	for (auto &rtas : destroyed_rtas)
+		table.vkDestroyAccelerationStructureKHR(vkdevice, rtas, nullptr);
 	for (auto &buffer : destroyed_buffers)
 		table.vkDestroyBuffer(vkdevice, buffer, nullptr);
 	for (auto &semaphore : destroyed_semaphores)
 		table.vkDestroySemaphore(vkdevice, semaphore, nullptr);
 	for (auto &pool : destroyed_descriptor_pools)
 		table.vkDestroyDescriptorPool(vkdevice, pool, nullptr);
+	for (auto &exec_set : destroyed_execution_sets)
+		table.vkDestroyIndirectExecutionSetEXT(vkdevice, exec_set, nullptr);
 	for (auto &semaphore : recycled_semaphores)
 		managers.semaphore.recycle(semaphore);
 	for (auto &event : recycled_events)
 		managers.event.recycle(event);
+	managers.descriptor_buffer.free(descriptor_buffer_allocs.data(), descriptor_buffer_allocs.size());
+	managers.descriptor_buffer.free_cached_descriptors(
+			cached_descriptor_payloads.data(), cached_descriptor_payloads.size());
 	VK_ASSERT(consumed_semaphores.empty());
 
 	if (!allocations.empty())
@@ -2804,11 +3026,15 @@ void Device::PerFrame::begin()
 	destroyed_buffer_views.clear();
 	destroyed_images.clear();
 	destroyed_buffers.clear();
+	destroyed_rtas.clear();
+	destroyed_execution_sets.clear();
 	destroyed_semaphores.clear();
 	destroyed_descriptor_pools.clear();
 	recycled_semaphores.clear();
 	recycled_events.clear();
 	allocations.clear();
+	descriptor_buffer_allocs.clear();
+	cached_descriptor_payloads.clear();
 
 	if (!in_destructor)
 		device.register_time_interval_nolock("CPU", std::move(wait_fence_ts), device.write_calibrated_timestamp_nolock(), "fence + recycle");
@@ -2870,17 +3096,33 @@ Device::PerFrame::~PerFrame()
 
 uint32_t Device::find_memory_type(uint32_t required, uint32_t mask) const
 {
+	uint32_t valid_device_local_mask = 0;
+	uint32_t valid_mask = 0;
+
 	for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++)
 	{
-		if ((1u << i) & mask)
+		if (((1u << i) & mask) != 0)
 		{
 			uint32_t flags = mem_props.memoryTypes[i].propertyFlags;
 			if ((flags & required) == required)
-				return i;
+			{
+				valid_mask |= 1u << i;
+				if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
+					valid_device_local_mask |= 1u << i;
+			}
 		}
 	}
 
-	return UINT32_MAX;
+	// If we don't request device local, try to avoid it.
+	// Avoids a quirk of NVK where we end up allocating device memory instead since DEVICE | COHERENT
+	// appears before COHERENT | CACHED.
+	if ((required & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0 && valid_mask != valid_device_local_mask)
+		valid_mask &= ~valid_device_local_mask;
+
+	if (valid_mask != 0)
+		return Util::trailing_zeroes(valid_mask);
+	else
+		return UINT32_MAX;
 }
 
 uint32_t Device::find_memory_type(BufferDomain domain, uint32_t mask) const
@@ -2948,6 +3190,23 @@ uint32_t Device::find_memory_type(BufferDomain domain, uint32_t mask) const
 		prio[1] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 		prio[2] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
 		break;
+
+	case BufferDomain::UMACachedCoherentPreferDevice:
+		prio[0] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+		          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		prio[1] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+		// On iGPU, we expect to find a UMA type, but RADV tends to report split heaps on iGPU for app compat reasons.
+		// If the device type is integrated we just assume that host visible memory isn't meaningfully slower than
+		// "device local" memory.
+		if (gpu_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+			prio[2] = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+		else
+			prio[2] = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+		break;
 	}
 
 	for (auto &p : prio)
@@ -2982,6 +3241,16 @@ uint32_t Device::find_memory_type(ImageDomain domain, uint32_t mask) const
 
 	case ImageDomain::LinearHost:
 		desired = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		fallback = 0;
+		break;
+
+	case ImageDomain::LinearDevice:
+		desired = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		fallback = 0;
+		break;
+
+	case ImageDomain::HostCopy:
+		desired = 0;
 		fallback = 0;
 		break;
 	}
@@ -3057,18 +3326,60 @@ static inline VkImageViewType get_image_view_type(const ImageCreateInfo &create_
 
 BufferViewHandle Device::create_buffer_view(const BufferViewCreateInfo &view_info)
 {
-	VkBufferViewCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
-	info.buffer = view_info.buffer->get_buffer();
-	info.format = view_info.format;
-	info.offset = view_info.offset;
-	info.range = view_info.range;
+	if (ext.supports_descriptor_buffer)
+	{
+		VkDescriptorAddressInfoEXT addr = { VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT };
+		VkDescriptorGetInfoEXT info = { VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT };
+		CachedDescriptorPayload ro = {};
+		CachedDescriptorPayload rw = {};
 
-	VkBufferView view;
-	auto res = table->vkCreateBufferView(device, &info, nullptr, &view);
-	if (res != VK_SUCCESS)
-		return BufferViewHandle(nullptr);
+		addr.address = view_info.buffer->get_device_address() + view_info.offset;
+		if (view_info.range == VK_WHOLE_SIZE)
+			addr.range = view_info.buffer->get_create_info().size - view_info.offset;
+		else
+			addr.range = view_info.range;
+		addr.format = view_info.format;
 
-	return BufferViewHandle(handle_pool.buffer_views.allocate(this, view, view_info));
+		VkFormatProperties3 props3 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+		get_format_properties(view_info.format, &props3);
+
+		if ((view_info.buffer->get_create_info().usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) != 0 &&
+		    (props3.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0)
+		{
+			ro = managers.descriptor_buffer.alloc_uniform_texel();
+			info.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+			info.data.pUniformTexelBuffer = &addr;
+			table->vkGetDescriptorEXT(
+					device, &info, managers.descriptor_buffer.get_descriptor_size_for_type(info.type), ro.ptr);
+		}
+
+		if ((view_info.buffer->get_create_info().usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0 &&
+		    (props3.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) != 0)
+		{
+			rw = managers.descriptor_buffer.alloc_storage_texel();
+			info.type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+			info.data.pStorageTexelBuffer = &addr;
+			table->vkGetDescriptorEXT(
+					device, &info, managers.descriptor_buffer.get_descriptor_size_for_type(info.type), rw.ptr);
+		}
+
+		return BufferViewHandle(handle_pool.buffer_views.allocate(this, ro, rw, view_info));
+	}
+	else
+	{
+		VkBufferViewCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO };
+		info.buffer = view_info.buffer->get_buffer();
+		info.format = view_info.format;
+		info.offset = view_info.offset;
+		info.range = view_info.range;
+
+		VkBufferView view;
+		auto res = table->vkCreateBufferView(device, &info, nullptr, &view);
+		if (res != VK_SUCCESS)
+			return BufferViewHandle(nullptr);
+
+		return BufferViewHandle(handle_pool.buffer_views.allocate(this, view, view_info));
+	}
 }
 
 class ImageResourceHolder
@@ -3098,6 +3409,7 @@ public:
 	VkImageView srgb_view = VK_NULL_HANDLE;
 	VkImageViewType default_view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
 	std::vector<VkImageView> rt_views;
+	std::vector<VkImageView> mip_views;
 	DeviceAllocation allocation;
 	DeviceAllocator *allocator = nullptr;
 	bool owned = true;
@@ -3174,7 +3486,8 @@ public:
 
 	bool create_default_views(const ImageCreateInfo &create_info, const VkImageViewCreateInfo *view_info,
 	                          const ImmutableYcbcrConversion *ycbcr_conversion,
-	                          bool create_unorm_srgb_views = false, const VkFormat *view_formats = nullptr)
+	                          bool create_unorm_srgb_views = false, bool create_mip_level_views = false,
+	                          const VkFormat *view_formats = nullptr)
 	{
 		VkDevice vkdevice = device->get_device();
 
@@ -3245,6 +3558,9 @@ public:
 				return false;
 		}
 
+		if (create_mip_level_views && !create_mip_views(*view_info))
+			return false;
+
 		return true;
 	}
 
@@ -3276,6 +3592,30 @@ private:
 
 				rt_views.push_back(rt_view);
 			}
+		}
+
+		return true;
+	}
+
+	bool create_mip_views(const VkImageViewCreateInfo &info)
+	{
+		VK_ASSERT(info.subresourceRange.levelCount != VK_REMAINING_MIP_LEVELS);
+		if (info.subresourceRange.levelCount <= 1)
+			return true;
+		mip_views.reserve(info.subresourceRange.levelCount);
+
+		auto view_info = info;
+
+		for (unsigned level = 0; level < info.subresourceRange.levelCount; level++)
+		{
+			view_info.subresourceRange.baseMipLevel = level;
+			view_info.subresourceRange.levelCount = 1;
+			VkImageView mip_view;
+
+			if (table.vkCreateImageView(device->get_device(), &view_info, nullptr, &mip_view) != VK_SUCCESS)
+				return false;
+
+			mip_views.push_back(mip_view);
 		}
 
 		return true;
@@ -3339,6 +3679,8 @@ private:
 			table.vkDestroyImageView(vkdevice, srgb_view, nullptr);
 		for (auto &view : rt_views)
 			table.vkDestroyImageView(vkdevice, view, nullptr);
+		for (auto &view : mip_views)
+			table.vkDestroyImageView(vkdevice, view, nullptr);
 
 		if (image)
 			table.vkDestroyImage(vkdevice, image, nullptr);
@@ -3355,6 +3697,14 @@ ImageViewHandle Device::create_image_view(const ImageViewCreateInfo &create_info
 	auto &image_create_info = create_info.image->get_create_info();
 
 	VkFormat format = create_info.format != VK_FORMAT_UNDEFINED ? create_info.format : image_create_info.format;
+
+	VkImageUsageFlags usage = create_info.image->get_create_info().usage;
+	VkFormatProperties3 props3 = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+	get_format_properties(format, &props3);
+	if ((props3.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0)
+		usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+	if ((props3.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0)
+		usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
 
 	VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	view_info.image = create_info.image->get_image();
@@ -3395,12 +3745,14 @@ ImageViewHandle Device::create_image_view(const ImageViewCreateInfo &create_info
 
 	ImageViewCreateInfo tmp = create_info;
 	tmp.format = format;
-	ImageViewHandle ret(handle_pool.image_views.allocate(this, holder.image_view, tmp));
+	ImageViewHandle ret(handle_pool.image_views.allocate(this, holder.image_view, tmp, usage));
 	if (ret)
 	{
 		holder.owned = false;
 		ret->set_alt_views(holder.depth_view, holder.stencil_view);
 		ret->set_render_target_views(std::move(holder.rt_views));
+		ret->set_mip_views(std::move(holder.mip_views));
+		ret->rebuild_cached_descriptor_payloads(create_info.image->get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
 		return ret;
 	}
 	else
@@ -3410,30 +3762,16 @@ ImageViewHandle Device::create_image_view(const ImageViewCreateInfo &create_info
 InitialImageBuffer Device::create_image_staging_buffer(const TextureFormatLayout &layout)
 {
 	InitialImageBuffer result;
-
-	BufferCreateInfo buffer_info = {};
-	buffer_info.domain = BufferDomain::Host;
-	buffer_info.size = layout.get_required_size();
-	buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	{
-		GRANITE_SCOPED_TIMELINE_EVENT_FILE(system_handles.timeline_trace_file, "allocate-image-staging-buffer");
-		result.buffer = create_buffer(buffer_info, nullptr);
-	}
-	set_name(*result.buffer, "image-upload-staging-buffer");
-
-	auto *mapped = static_cast<uint8_t *>(map_host_buffer(*result.buffer, MEMORY_ACCESS_WRITE_BIT));
-	{
-		GRANITE_SCOPED_TIMELINE_EVENT_FILE(system_handles.timeline_trace_file, "copy-image-staging-buffer");
-		memcpy(mapped, layout.data(), layout.get_required_size());
-	}
-	unmap_host_buffer(*result.buffer, MEMORY_ACCESS_WRITE_BIT);
-
+	result.host = { layout.data(), layout.get_required_size() };
 	layout.build_buffer_image_copies(result.blits);
 	return result;
 }
 
 InitialImageBuffer Device::create_image_staging_buffer(const ImageCreateInfo &info, const ImageInitialData *initial)
 {
+	// This method is very annoying to deal with and requires shuffling a lot of data around.
+	// Plumbing this through to host image copy is a hot mess and is avoided.
+
 	InitialImageBuffer result;
 
 	bool generate_mips = (info.misc & IMAGE_MISC_GENERATE_MIPS_BIT) != 0;
@@ -3460,6 +3798,28 @@ InitialImageBuffer Device::create_image_staging_buffer(const ImageCreateInfo &in
 		break;
 	default:
 		return {};
+	}
+
+	if (copy_levels == 1 && info.layers == 1)
+	{
+		result.host = { initial[0].data, layout.get_required_size() };
+		layout.build_buffer_image_copies(result.blits);
+		auto &blit = result.blits.front();
+		const auto &mip_info = layout.get_mip_info(0);
+
+		// Adjust the blit in case it's not tightly packed.
+		uint32_t src_row_length =
+				initial[0].row_length ? initial[0].row_length : mip_info.row_length;
+		uint32_t src_array_height =
+				initial[0].image_height ? initial[0].image_height : mip_info.image_height;
+
+		result.host.size = format_get_layer_size(
+				info.format, blit.imageSubresource.aspectMask, src_row_length, src_array_height, info.depth);
+
+		blit.bufferOffset = 0;
+		blit.bufferRowLength = src_row_length;
+		blit.bufferImageHeight = src_array_height;
+		return result;
 	}
 
 	BufferCreateInfo buffer_info = {};
@@ -3495,8 +3855,8 @@ InitialImageBuffer Device::create_image_staging_buffer(const ImageCreateInfo &in
 			uint32_t src_row_stride = layout.row_byte_stride(src_row_length);
 			uint32_t src_height_stride = layout.layer_byte_stride(src_array_height, src_row_stride);
 
-			uint8_t *dst = static_cast<uint8_t *>(layout.data(layer, level));
-			const uint8_t *src = static_cast<const uint8_t *>(initial[index].data);
+			auto *dst = static_cast<uint8_t *>(layout.data(layer, level));
+			const auto *src = static_cast<const uint8_t *>(initial[index].data);
 
 			for (uint32_t z = 0; z < mip_info.depth; z++)
 				for (uint32_t y = 0; y < mip_info.block_image_height; y++)
@@ -3559,7 +3919,7 @@ ImageHandle Device::create_image(const ImageCreateInfo &create_info, const Image
 }
 
 bool Device::allocate_image_memory(DeviceAllocation *allocation, const ImageCreateInfo &info,
-                                   VkImage image, VkImageTiling tiling)
+                                   VkImage image, VkImageTiling tiling, VkImageUsageFlags usage)
 {
 	if ((info.flags & VK_IMAGE_CREATE_DISJOINT_BIT) != 0 && info.num_memory_aliases == 0)
 	{
@@ -3658,7 +4018,8 @@ bool Device::allocate_image_memory(DeviceAllocation *allocation, const ImageCrea
 			if (reqs.alignment < 64 * 1024)
 				reqs.alignment = 64 * 1024;
 
-		uint32_t memory_type = find_memory_type(info.domain, reqs.memoryTypeBits);
+		auto domain = (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) != 0 ? ImageDomain::HostCopy : info.domain;
+		uint32_t memory_type = find_memory_type(domain, reqs.memoryTypeBits);
 		if (memory_type == UINT32_MAX)
 		{
 			LOGE("Failed to find memory type.\n");
@@ -3677,12 +4038,19 @@ bool Device::allocate_image_memory(DeviceAllocation *allocation, const ImageCrea
 
 		AllocationMode mode;
 		if (use_external)
+		{
 			mode = AllocationMode::External;
+		}
 		else if (tiling == VK_IMAGE_TILING_OPTIMAL &&
 		         (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) != 0)
+		{
 			mode = AllocationMode::OptimalRenderTarget;
+		}
 		else
-			mode = tiling == VK_IMAGE_TILING_OPTIMAL ? AllocationMode::OptimalResource : AllocationMode::LinearHostMappable;
+		{
+			mode = tiling == VK_IMAGE_TILING_OPTIMAL || info.domain == ImageDomain::LinearDevice ?
+			       AllocationMode::OptimalResource : AllocationMode::LinearHostMappable;
+		}
 
 		{
 			LOCK_MEMORY();
@@ -3734,7 +4102,9 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 	info.samples = create_info.samples;
 	info.pNext = create_info.pnext;
 
-	if (create_info.domain == ImageDomain::LinearHostCached || create_info.domain == ImageDomain::LinearHost)
+	if (create_info.domain == ImageDomain::LinearHostCached ||
+	    create_info.domain == ImageDomain::LinearHost ||
+	    create_info.domain == ImageDomain::LinearDevice)
 	{
 		info.tiling = VK_IMAGE_TILING_LINEAR;
 		info.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
@@ -3745,12 +4115,22 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 		info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	}
 
+	if ((create_info.misc & IMAGE_MISC_EXTERNAL_MEMORY_BIT) != 0)
+	{
+		if (info.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+		{
+			LOGE("Cannot use non-undefined initial layout for external memory.\n");
+			return {};
+		}
+
+		if (create_info.external.memory_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+			info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+	}
+
 	info.usage = create_info.usage;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	if (create_info.domain == ImageDomain::Transient)
 		info.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-	if (staging_buffer)
-		info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
 	info.flags = create_info.flags;
 
@@ -3868,7 +4248,7 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 			return ImageHandle(nullptr);
 
 		VkImageFormatProperties2 props = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
-		if (!get_image_format_properties(info.format, info.imageType, info.tiling, info.usage, info.flags, nullptr, &props))
+		if (!get_image_format_properties(info.format, info.imageType, info.tiling, info.usage, info.flags, info.pNext, &props))
 			return ImageHandle(nullptr);
 
 		if (!props.imageFormatProperties.maxArrayLayers ||
@@ -3912,6 +4292,38 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 		    { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
 		external_format_info.handleType = create_info.external.memory_handle_type;
 
+		VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info =
+				{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT };
+
+		VkImageFormatListCreateInfo format_list = {};
+		if (const auto *list_info = find_pnext<VkImageFormatListCreateInfo>(
+				info.pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO))
+		{
+			format_list = *list_info;
+			format_list.pNext = nullptr;
+			external_format_info.pNext = &format_list;
+		}
+
+		if (info.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+		{
+			modifier_info.pNext = external_format_info.pNext;
+			external_format_info.pNext = &modifier_info;
+
+			auto *drm_info = find_pnext<VkImageDrmFormatModifierExplicitCreateInfoEXT>(
+					info.pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+			if (!drm_info)
+			{
+				// There's also the modifier list for export purposes, but we don't care about that yet.
+				LOGE("Trying to create DRM modifier image without explicit info.\n");
+				return ImageHandle(nullptr);
+			}
+
+			modifier_info.drmFormatModifier = drm_info->drmFormatModifier;
+			modifier_info.sharingMode = info.sharingMode;
+			modifier_info.queueFamilyIndexCount = info.queueFamilyIndexCount;
+			modifier_info.pQueueFamilyIndices = info.pQueueFamilyIndices;
+		}
+
 		props2.pNext = &external_props;
 		if (!get_image_format_properties(info.format, info.imageType, info.tiling,
 		                                 info.usage, info.flags,
@@ -3945,13 +4357,37 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 		info.pNext = &external_info;
 	}
 
+	// FIXME: Is there a more intelligent way to detect if we should be using host image copy?
+	if (ext.vk14_features.hostImageCopy && staging_buffer && staging_buffer->host.size &&
+	    (gpu_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+	     gpu_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU))
+	{
+		VkHostImageCopyDevicePerformanceQuery query =
+				{ VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY };
+		VkImageFormatProperties2 props2 = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+		props2.pNext = &query;
+
+		if (get_image_format_properties(info.format, info.imageType, info.tiling,
+		                                info.usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+										info.flags, info.pNext, &props2))
+		{
+			// If we don't lose compression, go ahead.
+			if (query.optimalDeviceAccess)
+				info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+		}
+	}
+
+	bool generate_mips = (create_info.misc & IMAGE_MISC_GENERATE_MIPS_BIT) != 0;
+	if (staging_buffer && (generate_mips || (info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0))
+		info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
 	if (table->vkCreateImage(device, &info, nullptr, &holder.image) != VK_SUCCESS)
 	{
 		LOGE("Failed to create image in vkCreateImage.\n");
 		return ImageHandle(nullptr);
 	}
 
-	if (!allocate_image_memory(&holder.allocation, create_info, holder.image, info.tiling))
+	if (!allocate_image_memory(&holder.allocation, create_info, holder.image, info.tiling, info.usage))
 	{
 		LOGE("Failed to allocate memory for image.\n");
 		return ImageHandle(nullptr);
@@ -3966,12 +4402,13 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 	                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
 	                               image_usage_video_flags)) != 0 &&
 	                (create_info.misc & IMAGE_MISC_NO_DEFAULT_VIEWS_BIT) == 0;
+	bool create_mip_views = info.mipLevels > 1 && (create_info.misc & IMAGE_MISC_CREATE_PER_MIP_LEVEL_VIEWS_BIT) != 0;
 
 	VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
 	if (has_view)
 	{
 		if (!holder.create_default_views(tmpinfo, nullptr, create_info.ycbcr_conversion,
-		                                 create_unorm_srgb_views, view_formats))
+		                                 create_unorm_srgb_views, create_mip_views, view_formats))
 		{
 			return ImageHandle(nullptr);
 		}
@@ -3985,9 +4422,11 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 		if (has_view)
 		{
 			handle->get_view().set_alt_views(holder.depth_view, holder.stencil_view);
-			handle->get_view().set_render_target_views(std::move(holder.rt_views));
+			handle->get_view().set_render_target_views(holder.rt_views);
+			handle->get_view().set_mip_views(holder.mip_views);
 			handle->get_view().set_unorm_view(holder.unorm_view);
 			handle->get_view().set_srgb_view(holder.srgb_view);
+			handle->get_view().rebuild_cached_descriptor_payloads(handle->get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
 		}
 	}
 
@@ -3996,58 +4435,131 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 	// Copy initial data to texture.
 	if (staging_buffer)
 	{
+		auto *buffer = staging_buffer->buffer.get();
+
+		// TODO: If we have host image copy, we can bypass this whole thing.
+		BufferHandle scratch_buffer;
+		if (!buffer && (info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0)
+		{
+			if (staging_buffer->host.size == 0)
+			{
+				LOGE("Must specifiy either host scratch or buffer.\n");
+				return ImageHandle(nullptr);
+			}
+
+			BufferCreateInfo scratch_info = {};
+			scratch_info.domain = BufferDomain::Host;
+			scratch_info.size = staging_buffer->host.size;
+			scratch_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+			scratch_buffer = create_buffer(scratch_info, staging_buffer->host.data);
+			buffer = scratch_buffer.get();
+		}
+
 		VK_ASSERT(create_info.domain != ImageDomain::Transient);
 		VK_ASSERT(create_info.initial_layout != VK_IMAGE_LAYOUT_UNDEFINED);
-		bool generate_mips = (create_info.misc & IMAGE_MISC_GENERATE_MIPS_BIT) != 0;
 
 		// Now we've used the TRANSFER queue to copy data over to the GPU.
 		// For mipmapping, we're now moving over to graphics,
 		// the transfer queue is designed for CPU <-> GPU and that's it.
 		// For concurrent queue mode, we just need to inject a semaphore.
 
-		auto transfer_cmd = request_command_buffer(CommandBuffer::Type::AsyncTransfer);
+		CommandBufferHandle transfer_cmd;
 
-		transfer_cmd->image_barrier(*handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		                            VK_PIPELINE_STAGE_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
-		                            VK_ACCESS_TRANSFER_WRITE_BIT);
+		if ((info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) == 0)
+		{
+			transfer_cmd = request_command_buffer(CommandBuffer::Type::AsyncTransfer);
 
-		transfer_cmd->begin_region("copy-image-to-gpu");
-		transfer_cmd->copy_buffer_to_image(*handle, *staging_buffer->buffer,
-		                                   staging_buffer->blits.size(), staging_buffer->blits.data());
-		transfer_cmd->end_region();
+			transfer_cmd->image_barrier(*handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			                            VK_PIPELINE_STAGE_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+			                            VK_ACCESS_TRANSFER_WRITE_BIT);
+
+			transfer_cmd->begin_region("copy-image-to-gpu");
+			transfer_cmd->copy_buffer_to_image(*handle, *buffer,
+			                                   staging_buffer->blits.size(), staging_buffer->blits.data());
+			transfer_cmd->end_region();
+		}
+		else
+		{
+			VkHostImageLayoutTransitionInfo transition = { VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO };
+			transition.image = holder.image;
+			transition.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			transition.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			transition.subresourceRange = {
+				format_to_aspect_mask(info.format),
+				0, VK_REMAINING_MIP_LEVELS,
+				0, VK_REMAINING_ARRAY_LAYERS,
+			};
+			table->vkTransitionImageLayout(device, 1, &transition);
+
+			VkCopyMemoryToImageInfo copy = { VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO };
+			copy.dstImage = handle->get_image();
+			copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			copy.regionCount = staging_buffer->blits.size();
+			SmallVector<VkMemoryToImageCopy, 32> copies(copy.regionCount);
+			copy.pRegions = copies.data();
+
+			for (uint32_t i = 0; i < copy.regionCount; i++)
+			{
+				auto &dst = copies[i];
+				auto &src = staging_buffer->blits[i];
+				dst.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
+				dst.pHostPointer = static_cast<const uint8_t *>(staging_buffer->host.data) + src.bufferOffset;
+				dst.imageSubresource = src.imageSubresource;
+				dst.imageOffset = src.imageOffset;
+				dst.imageExtent = src.imageExtent;
+				dst.memoryRowLength = src.bufferRowLength;
+				dst.memoryImageHeight = src.bufferImageHeight;
+			}
+
+			// Bang the memory straight into the image without a staging copy.
+			table->vkCopyMemoryToImage(device, &copy);
+		}
 
 		if (generate_mips)
 		{
 			auto graphics_cmd = request_command_buffer(CommandBuffer::Type::Generic);
 			Semaphore sem;
 
-			submit(transfer_cmd, nullptr, 1, &sem);
-			add_wait_semaphore(CommandBuffer::Type::Generic, sem, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, true);
+			if (transfer_cmd)
+				submit_and_sync_to_queues(transfer_cmd, 1u << QUEUE_INDEX_GRAPHICS);
+
+			auto src_layout =
+					(info.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) != 0 ?
+					VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
 			graphics_cmd->begin_region("mipgen");
-			graphics_cmd->barrier_prepare_generate_mipmap(*handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			                                              VK_PIPELINE_STAGE_NONE,
-			                                              0, true);
+			graphics_cmd->barrier_prepare_generate_mipmap(*handle, src_layout, VK_PIPELINE_STAGE_NONE, 0, true);
 			graphics_cmd->generate_mipmap(*handle);
 			graphics_cmd->end_region();
+
+			bool sync_with_graphics = (queue_flags & IMAGE_MISC_CONCURRENT_QUEUE_GRAPHICS_BIT) != 0;
 
 			graphics_cmd->image_barrier(
 					*handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					create_info.initial_layout,
 					VK_PIPELINE_STAGE_2_BLIT_BIT, 0,
-					VK_PIPELINE_STAGE_NONE, 0);
+					sync_with_graphics ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_NONE,
+					sync_with_graphics ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_NONE);
 
 			transition_cmd = std::move(graphics_cmd);
 		}
-		else
+		else if (transfer_cmd)
 		{
+			bool sync_with_transfer = (create_info.misc & IMAGE_MISC_CONCURRENT_QUEUE_ASYNC_TRANSFER_BIT) != 0;
+
 			transfer_cmd->image_barrier(
 					*handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 					create_info.initial_layout,
 					VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-					VK_PIPELINE_STAGE_NONE, 0);
+					sync_with_transfer ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_NONE,
+					sync_with_transfer ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_NONE);
 
 			transition_cmd = std::move(transfer_cmd);
+		}
+		else
+		{
+			// With host copies, we should just stay in general layout.
+			handle->set_layout(Layout::General);
 		}
 	}
 	else if (create_info.initial_layout != VK_IMAGE_LAYOUT_UNDEFINED)
@@ -4079,57 +4591,31 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 	// For concurrent queue, make sure that compute, transfer or video decode can see the final image as well.
 	if (transition_cmd)
 	{
-		constexpr auto max_queues = Util::ecast(CommandBuffer::Type::Count);
-		VkPipelineStageFlags2 stages[max_queues];
-		CommandBuffer::Type types[max_queues];
-		Semaphore sem[max_queues];
-		uint32_t sem_count = 0;
+		uint32_t sync_queues = 0;
 
+		// These are implied by default.
 		if (queue_flags & IMAGE_MISC_CONCURRENT_QUEUE_GRAPHICS_BIT)
-		{
-			types[sem_count] = CommandBuffer::Type::Generic;
-			stages[sem_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			sem_count++;
-		}
-
+			sync_queues |= 1u << QUEUE_INDEX_GRAPHICS;
 		if (queue_flags & IMAGE_MISC_CONCURRENT_QUEUE_ASYNC_COMPUTE_BIT)
-		{
-			types[sem_count] = CommandBuffer::Type::AsyncCompute;
-			stages[sem_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			if (stages[sem_count] != 0)
-				sem_count++;
-		}
+			sync_queues |= 1u << QUEUE_INDEX_COMPUTE;
 
 		// Do not synchronize transfer/video queues here unless we explicitly asked for it.
 		if (create_info.misc & IMAGE_MISC_CONCURRENT_QUEUE_ASYNC_TRANSFER_BIT)
 		{
-			types[sem_count] = CommandBuffer::Type::AsyncTransfer;
-			stages[sem_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			if (stages[sem_count] != 0)
-				sem_count++;
+			// Avoid transfer -> graphics -> transfer cycle, have to flush transfer queue before we introduce dependency.
+			if (generate_mips)
+			{
+				LOCK();
+				flush_frame_nolock(QUEUE_INDEX_TRANSFER);
+			}
+			sync_queues |= 1u << QUEUE_INDEX_TRANSFER;
 		}
-
 		if (create_info.misc & IMAGE_MISC_CONCURRENT_QUEUE_VIDEO_DECODE_BIT)
-		{
-			types[sem_count] = CommandBuffer::Type::VideoDecode;
-			stages[sem_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			if (stages[sem_count] != 0)
-				sem_count++;
-		}
-
+			sync_queues |= 1u << QUEUE_INDEX_VIDEO_DECODE;
 		if (create_info.misc & IMAGE_MISC_CONCURRENT_QUEUE_VIDEO_ENCODE_BIT)
-		{
-			types[sem_count] = CommandBuffer::Type::VideoEncode;
-			stages[sem_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			if (stages[sem_count] != 0)
-				sem_count++;
-		}
+			sync_queues |= 1u << QUEUE_INDEX_VIDEO_ENCODE;
 
-		VK_ASSERT(sem_count);
-
-		submit(transition_cmd, nullptr, sem_count, sem);
-		for (uint32_t i = 0; i < sem_count; i++)
-			add_wait_semaphore(types[i], sem[i], stages[i], true);
+		submit_and_sync_to_queues(transition_cmd, sync_queues);
 	}
 
 	return handle;
@@ -4227,13 +4713,17 @@ BindlessDescriptorPoolHandle Device::create_bindless_descriptor_pool(BindlessRes
 	auto *allocator = request_descriptor_set_allocator(layout, stages_for_sets, nullptr);
 
 	VkDescriptorPool pool = VK_NULL_HANDLE;
-	if (allocator)
-		pool = allocator->allocate_bindless_pool(num_sets, num_descriptors);
 
-	if (!pool)
+	if (!ext.supports_descriptor_buffer)
 	{
-		LOGE("Failed to allocate bindless pool.\n");
-		return BindlessDescriptorPoolHandle{nullptr};
+		if (allocator)
+			pool = allocator->allocate_bindless_pool(num_sets, num_descriptors);
+
+		if (!pool)
+		{
+			LOGE("Failed to allocate bindless pool.\n");
+			return BindlessDescriptorPoolHandle{nullptr};
+		}
 	}
 
 	auto *handle = handle_pool.bindless_descriptor_pool.allocate(this, allocator, pool,
@@ -4289,10 +4779,11 @@ BufferHandle Device::create_imported_host_buffer(const BufferCreateInfo &create_
 	}
 
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	VkBufferUsageFlags2CreateInfo usage2 = { VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO };
 	info.size = create_info.size;
-	info.usage = create_info.usage;
+	usage2.usage = create_info.usage;
 	if (get_device_features().vk12_features.bufferDeviceAddress)
-		info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		usage2.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	info.pNext = &external_info;
 
@@ -4301,12 +4792,24 @@ BufferHandle Device::create_imported_host_buffer(const BufferCreateInfo &create_
 	uint32_t sharing_indices[QUEUE_INDEX_COUNT];
 	fill_buffer_sharing_indices(info, sharing_indices);
 
+	if (ext.vk14_features.maintenance5)
+	{
+		usage2.pNext = info.pNext;
+		info.pNext = &usage2;
+	}
+	else
+		info.usage = VkBufferUsageFlags(usage2.usage);
+
 	VkBuffer buffer;
 	VkMemoryRequirements reqs;
 	if (table->vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS)
 		return BufferHandle{};
 
 	table->vkGetBufferMemoryRequirements(device, buffer, &reqs);
+
+	reqs.alignment = std::max<uint32_t>(reqs.alignment, gpu_props.limits.nonCoherentAtomSize);
+	// For BDA purposes
+	reqs.alignment = std::max<uint32_t>(reqs.alignment, 16u);
 
 	// Weird workaround for latest AMD Windows drivers which sets memoryTypeBits to 0 when using the external handle type.
 	if (!reqs.memoryTypeBits)
@@ -4401,6 +4904,187 @@ BufferHandle Device::create_imported_host_buffer(const BufferCreateInfo &create_
 	return handle;
 }
 
+RTASHandle Device::create_rtas(VkAccelerationStructureTypeKHR type, BufferHandle buffer,
+                               VkDeviceSize offset, VkDeviceSize size)
+{
+	if (!ext.rtas_features.accelerationStructure)
+	{
+		LOGE("RTAS not supported on this driver.\n");
+		return {};
+	}
+
+	VK_ASSERT(buffer->get_create_info().usage & VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+	VK_ASSERT(offset + size <= buffer->get_create_info().size);
+
+	VkAccelerationStructureCreateInfoKHR rtas_info = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
+	rtas_info.buffer = buffer->get_buffer();
+	rtas_info.offset = offset;
+	rtas_info.size = size;
+	rtas_info.type = type;
+
+	VkAccelerationStructureKHR rtas;
+	if (table->vkCreateAccelerationStructureKHR(device, &rtas_info, nullptr, &rtas) != VK_SUCCESS)
+	{
+		LOGE("Failed to create RTAS.\n");
+		return {};
+	}
+
+	RTASHandle handle(handle_pool.rtas.allocate(this, rtas, rtas_info.type, std::move(buffer)));
+	return handle;
+}
+
+RTASHandle Device::create_rtas(VkAccelerationStructureTypeKHR type, VkDeviceSize size)
+{
+	if (!ext.rtas_features.accelerationStructure)
+	{
+		LOGE("RTAS not supported on this driver.\n");
+		return {};
+	}
+
+	BufferHandle buffer;
+	BufferCreateInfo buffer_info = {};
+	buffer_info.size = size;
+	buffer_info.domain = BufferDomain::Device;
+	buffer_info.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+	buffer = create_buffer(buffer_info);
+
+	return create_rtas(type, std::move(buffer), 0, size);
+}
+
+RTASHandle Device::create_rtas(const TopRTASCreateInfo &info, CommandBuffer *cmd)
+{
+	if (!ext.rtas_features.accelerationStructure)
+	{
+		LOGE("RTAS not supported on this driver.\n");
+		return {};
+	}
+	VkAccelerationStructureBuildGeometryInfoKHR geom_info =
+			{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	VkAccelerationStructureBuildSizesInfoKHR size_info =
+			{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+
+	geom_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	geom_info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+	geom_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+	uint32_t primitive_count = info.count;
+
+	VkAccelerationStructureGeometryKHR geom = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+	geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+	auto &inst = geom.geometry.instances;
+	inst.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+	inst.arrayOfPointers = VK_TRUE;
+	geom_info.geometryCount = 1;
+	geom_info.pGeometries = &geom;
+
+	table->vkGetAccelerationStructureBuildSizesKHR(
+			device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+			&geom_info, &primitive_count, &size_info);
+
+	auto handle = create_rtas(geom_info.type, size_info.accelerationStructureSize);
+	handle->set_scratch_size(size_info.buildScratchSize, size_info.updateScratchSize);
+
+	if (cmd)
+		cmd->build_rtas(BuildMode::Build, *handle, info);
+
+	return handle;
+}
+
+RTASHandle Device::create_rtas(const BottomRTASCreateInfo &info, CommandBuffer *cmd, QueryPoolHandle *compacted_size)
+{
+	if (!ext.rtas_features.accelerationStructure)
+	{
+		LOGE("RTAS not supported on this driver.\n");
+		return {};
+	}
+
+	if (compacted_size && !cmd)
+	{
+		LOGE("If specifying compacted size, must have a command buffer.\n");
+		return {};
+	}
+
+	if (compacted_size && info.mode != BLASMode::Static)
+	{
+		LOGE("Only Static mode supports compaction.\n");
+		return {};
+	}
+
+	VkAccelerationStructureBuildGeometryInfoKHR geom_info =
+			{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR };
+	VkAccelerationStructureBuildSizesInfoKHR size_info =
+			{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+
+	geom_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+	geom_info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+
+	switch (info.mode)
+	{
+	case BLASMode::Static:
+		geom_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+		                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+		break;
+
+	case BLASMode::Skinned:
+		geom_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+		                  VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+		break;
+	}
+
+	Util::SmallVector<VkAccelerationStructureGeometryKHR> geometries;
+	Util::SmallVector<uint32_t> primitive_counts;
+
+	geometries.reserve(info.count);
+	primitive_counts.reserve(info.count);
+
+	for (size_t i = 0; i < info.count; i++)
+	{
+		auto &input = info.geometries[i];
+		VkAccelerationStructureGeometryKHR geom = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+		geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+		auto &tri = geom.geometry.triangles;
+		tri.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+
+		tri.vertexFormat = input.format;
+		tri.vertexData.deviceAddress = input.vbo;
+		tri.maxVertex = input.num_vertices - 1;
+		tri.vertexStride = input.stride;
+
+		tri.indexData.deviceAddress = input.ibo;
+		tri.indexType = input.index_type;
+		VK_ASSERT(input.ibo || input.index_type == VK_INDEX_TYPE_NONE_KHR);
+
+		tri.transformData.deviceAddress = input.transform;
+
+		geometries.push_back(geom);
+		primitive_counts.push_back(input.num_primitives);
+	}
+
+	geom_info.geometryCount = info.count;
+	geom_info.pGeometries = geometries.data();
+
+	table->vkGetAccelerationStructureBuildSizesKHR(
+			device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+			&geom_info, primitive_counts.data(), &size_info);
+
+	auto handle = create_rtas(geom_info.type, size_info.accelerationStructureSize);
+	handle->set_scratch_size(size_info.buildScratchSize, size_info.updateScratchSize);
+
+	if (cmd)
+	{
+		cmd->build_rtas(BuildMode::Build, *handle, info);
+
+		if (compacted_size)
+		{
+			auto query = frame().query_pool_rtas.allocate_query(cmd->get_command_buffer());
+			cmd->write_compacted_rtas_size(*handle, *query);
+			*compacted_size = std::move(query);
+		}
+	}
+
+	return handle;
+}
+
 BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const void *initial)
 {
 	DeviceAllocation allocation;
@@ -4421,10 +5105,11 @@ BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const vo
 	}
 
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	VkBufferUsageFlags2CreateInfo usage2 = { VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO };
 	info.size = create_info.size;
-	info.usage = create_info.usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	usage2.usage = create_info.usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	if (get_device_features().vk12_features.bufferDeviceAddress)
-		info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		usage2.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	info.pNext = create_info.pnext;
 
@@ -4445,7 +5130,7 @@ BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const vo
 		    { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
 		VkExternalBufferProperties external_buffer_props = { VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
 		external_buffer_props_info.handleType = create_info.external.memory_handle_type;
-		external_buffer_props_info.usage = info.usage;
+		external_buffer_props_info.usage = VkBufferUsageFlags(usage2.usage);
 		external_buffer_props_info.flags = info.flags;
 		vkGetPhysicalDeviceExternalBufferProperties(gpu, &external_buffer_props_info, &external_buffer_props);
 
@@ -4472,6 +5157,14 @@ BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const vo
 		info.pNext = &external_info;
 	}
 
+	if (ext.vk14_features.maintenance5)
+	{
+		usage2.pNext = info.pNext;
+		info.pNext = &usage2;
+	}
+	else
+		info.usage = VkBufferUsageFlags(usage2.usage);
+
 	if (table->vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS)
 		return BufferHandle(nullptr);
 
@@ -4479,6 +5172,10 @@ BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const vo
 	VkBufferMemoryRequirementsInfo2 req_info = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
 	req_info.buffer = buffer;
 	table->vkGetBufferMemoryRequirements2(device, &req_info, &reqs);
+
+	reqs.memoryRequirements.alignment = std::max<uint32_t>(reqs.memoryRequirements.alignment, gpu_props.limits.nonCoherentAtomSize);
+	// For BDA purposes
+	reqs.memoryRequirements.alignment = std::max<uint32_t>(reqs.memoryRequirements.alignment, 16u);
 
 	if (create_info.allocation_requirements.size)
 	{
@@ -4602,8 +5299,12 @@ BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const vo
 			cmd->end_region();
 		}
 
-		LOCK();
-		submit_staging(cmd, true);
+		uint32_t queue_indices = (1u << QUEUE_INDEX_GRAPHICS) | (1u << QUEUE_INDEX_COMPUTE);
+		if (ext.supports_video_decode_queue)
+			queue_indices |= 1u << QUEUE_INDEX_VIDEO_DECODE;
+		if (ext.supports_video_encode_queue)
+			queue_indices |= 1u << QUEUE_INDEX_VIDEO_ENCODE;
+		submit_and_sync_to_queues(cmd, queue_indices);
 	}
 	else if (need_init)
 	{
@@ -4720,7 +5421,7 @@ VkFormat Device::get_default_depth_format() const
 uint64_t Device::allocate_cookie()
 {
 	// Reserve lower bits for "special purposes".
-	return cookie.fetch_add(16, std::memory_order_relaxed) + 16;
+	return cookie.fetch_add(32, std::memory_order_relaxed) + 32;
 }
 
 const RenderPass &Device::request_render_pass(const RenderPassInfo &info, bool compatible)

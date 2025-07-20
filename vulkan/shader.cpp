@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -26,6 +26,10 @@
 #ifdef GRANITE_VULKAN_SPIRV_CROSS
 #include "spirv_cross.hpp"
 using namespace spirv_cross;
+#endif
+
+#ifdef HAVE_GRANITE_VULKAN_POST_MORTEM
+#include "post_mortem.hpp"
 #endif
 
 using namespace Util;
@@ -107,7 +111,8 @@ PipelineLayout::PipelineLayout(Hash hash, Device *device_, const CombinedResourc
 	device->register_pipeline_layout(pipe_layout, get_hash(), info);
 #endif
 
-	create_update_templates();
+	if (!device->get_device_features().descriptor_buffer_features.descriptorBuffer)
+		create_update_templates();
 }
 
 void PipelineLayout::create_update_templates()
@@ -160,6 +165,21 @@ void PipelineLayout::create_update_templates()
 			}
 		});
 
+		for_each_bit(set_layout.rtas_mask, [&](uint32_t binding) {
+			unsigned array_size = set_layout.array_size[binding];
+			VK_ASSERT(update_count < VULKAN_NUM_BINDINGS);
+			for (unsigned i = 0; i < array_size; i++)
+			{
+				auto &entry = update_entries[update_count++];
+				entry.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+				entry.dstBinding = binding;
+				entry.dstArrayElement = i;
+				entry.descriptorCount = 1;
+				entry.offset = offsetof(ResourceBinding, rtas) + sizeof(ResourceBinding) * (binding + i);
+				entry.stride = sizeof(ResourceBinding);
+			}
+		});
+
 		for_each_bit(set_layout.sampled_texel_buffer_mask, [&](uint32_t binding) {
 			unsigned array_size = set_layout.array_size[binding];
 			VK_ASSERT(update_count < VULKAN_NUM_BINDINGS);
@@ -170,7 +190,7 @@ void PipelineLayout::create_update_templates()
 				entry.dstBinding = binding;
 				entry.dstArrayElement = i;
 				entry.descriptorCount = 1;
-				entry.offset = offsetof(ResourceBinding, buffer_view) + sizeof(ResourceBinding) * (binding + i);
+				entry.offset = offsetof(ResourceBinding, buffer_view.handle) + sizeof(ResourceBinding) * (binding + i);
 				entry.stride = sizeof(ResourceBinding);
 			}
 		});
@@ -185,7 +205,7 @@ void PipelineLayout::create_update_templates()
 				entry.dstBinding = binding;
 				entry.dstArrayElement = i;
 				entry.descriptorCount = 1;
-				entry.offset = offsetof(ResourceBinding, buffer_view) + sizeof(ResourceBinding) * (binding + i);
+				entry.offset = offsetof(ResourceBinding, buffer_view.handle) + sizeof(ResourceBinding) * (binding + i);
 				entry.stride = sizeof(ResourceBinding);
 			}
 		});
@@ -251,10 +271,7 @@ void PipelineLayout::create_update_templates()
 				entry.dstBinding = binding;
 				entry.dstArrayElement = i;
 				entry.descriptorCount = 1;
-				if (set_layout.fp_mask & (1u << binding))
-					entry.offset = offsetof(ResourceBinding, image.fp) + sizeof(ResourceBinding) * (binding + i);
-				else
-					entry.offset = offsetof(ResourceBinding, image.integer) + sizeof(ResourceBinding) * (binding + i);
+				entry.offset = offsetof(ResourceBinding, image.fp) + sizeof(ResourceBinding) * (binding + i);
 				entry.stride = sizeof(ResourceBinding);
 			}
 		});
@@ -283,7 +300,7 @@ void PipelineLayout::create_update_templates()
 		if (desc_set == push_set_index)
 		{
 			info.descriptorSetLayout = set_allocators[desc_set]->get_layout_for_push();
-			info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+			info.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS;
 		}
 		else
 		{
@@ -545,6 +562,17 @@ bool Shader::reflect_resource_layout(ResourceLayout &layout, const uint32_t *dat
 		update_array_info(layout, compiler.get_type(buffer.type_id), set, binding);
 	}
 
+	for (auto &buffer : resources.acceleration_structures)
+	{
+		auto set = compiler.get_decoration(buffer.id, spv::DecorationDescriptorSet);
+		auto binding = compiler.get_decoration(buffer.id, spv::DecorationBinding);
+		VK_ASSERT(set < VULKAN_NUM_DESCRIPTOR_SETS);
+		VK_ASSERT(binding < VULKAN_NUM_BINDINGS);
+
+		layout.sets[set].rtas_mask |= 1u << binding;
+		update_array_info(layout, compiler.get_type(buffer.type_id), set, binding);
+	}
+
 	for (auto &attrib : resources.stage_inputs)
 	{
 		auto location = compiler.get_decoration(attrib.id, spv::DecorationLocation);
@@ -603,6 +631,10 @@ Shader::Shader(Hash hash, Device *device_, const uint32_t *data, size_t size,
 	auto &table = device->get_device_table();
 	if (table.vkCreateShaderModule(device->get_device(), &info, nullptr, &module) != VK_SUCCESS)
 		LOGE("Failed to create shader module.\n");
+
+#ifdef HAVE_GRANITE_VULKAN_POST_MORTEM
+	PostMortem::register_shader(data, size);
+#endif
 
 #ifdef GRANITE_VULKAN_FOSSILIZE
 	device->register_shader_module(module, get_hash(), info);

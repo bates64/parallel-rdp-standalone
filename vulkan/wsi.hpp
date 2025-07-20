@@ -1,4 +1,4 @@
-/* Copyright (c) 2017-2023 Hans-Kristian Arntzen
+/* Copyright (c) 2017-2024 Hans-Kristian Arntzen
  *
  * Permission is hereby granted, free of charge, to any person obtaining
  * a copy of this software and associated documentation files (the
@@ -131,6 +131,8 @@ public:
 	virtual const VkApplicationInfo *get_application_info();
 
 	virtual void begin_drop_event();
+	virtual void begin_soft_keyboard(const std::string &initial);
+	virtual void end_soft_keyboard();
 
 	enum class MessageType { Error, Warning, Info };
 	virtual void show_message_box(const std::string &str, MessageType type);
@@ -158,7 +160,9 @@ enum class BackbufferFormat
 	sRGB,
 	HDR10,
 	DisplayP3,
-	UNORMPassthrough
+	UNORMPassthrough,
+	scRGB,
+	Custom
 };
 
 class WSI
@@ -168,10 +172,21 @@ public:
 	void set_platform(WSIPlatform *platform);
 	void set_present_mode(PresentMode mode);
 	void set_backbuffer_format(BackbufferFormat format);
+	// This is mostly for debug/development, ignores exposed formats and forces it.
+	void set_custom_backbuffer_format(VkSurfaceFormatKHR format);
+
+	struct ImageCompression
+	{
+		VkImageCompressionFlagBitsEXT type = VK_IMAGE_COMPRESSION_DEFAULT_EXT;
+		VkImageCompressionFixedRateFlagsEXT fixed_rates = 0;
+	};
+	void set_image_compression_control(const ImageCompression &compression);
 
 	// Latency is normally pretty low, but this aims to target
 	// really low latency. Only suitable for cases where rendering loads are extremely simple.
-	void set_low_latency_mode(bool enable);
+	void set_present_low_latency_mode(bool enable);
+	// Engages NV_low_latency2 / AMD_anti_lag, etc, which aim to reduce CPU <-> GPU submit delays.
+	void set_gpu_submit_low_latency_mode(bool enable);
 
 	inline BackbufferFormat get_backbuffer_format() const
 	{
@@ -253,6 +268,16 @@ public:
 	// The normal app loop is something like begin_frame() -> submit work -> end_frame().
 	bool end_frame();
 
+	// Signals that the next present is merely a dupe of a previous one,
+	// and that frame should not participate in present wait.
+	void set_next_present_is_duplicated();
+
+	// If true, and present wait is supported, the implementation will use more swapchain images than normal,
+	// and make it feasible to render duplicate frames without needlessly draining the GPU of work.
+	// This is mostly just a thing for an emulator which may be outputting at 30 unique FPS, but at 60 VI/s,
+	// meaning the same frames is duplicated.
+	void set_frame_duplication_aware(bool enable);
+
 	// For external swapchains we don't have a normal acquire -> present cycle.
 	// - set_external_frame()
 	//   - index replaces the acquire next image index.
@@ -305,7 +330,13 @@ private:
 	VkSurfaceFormatKHR swapchain_surface_format = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
 	PresentMode current_present_mode = PresentMode::SyncToVBlank;
 	PresentMode present_mode = PresentMode::SyncToVBlank;
-	bool low_latency_mode_enable = false;
+	bool low_latency_mode_enable_present = false;
+	bool low_latency_mode_enable_gpu_submit = false;
+	bool low_latency_anti_lag_present_valid = false;
+
+	void emit_marker_pre_present();
+	void emit_marker_post_present();
+	void emit_end_of_frame_markers();
 
 	VkPresentModeKHR active_present_mode = VK_PRESENT_MODE_FIFO_KHR;
 	std::vector<VkPresentModeKHR> present_mode_compat_group;
@@ -314,6 +345,7 @@ private:
 	VkImageUsageFlags current_extra_usage = 0;
 	VkImageUsageFlags extra_usage = 0;
 	bool swapchain_is_suboptimal = false;
+	ImageCompression current_compression, compression;
 
 	enum class SwapchainError
 	{
@@ -338,6 +370,10 @@ private:
 
 	BackbufferFormat backbuffer_format = BackbufferFormat::sRGB;
 	BackbufferFormat current_backbuffer_format = BackbufferFormat::sRGB;
+	VkSurfaceFormatKHR current_custom_backbuffer_format = {};
+	VkSurfaceFormatKHR custom_backbuffer_format = {};
+
+	bool has_backbuffer_format_delta() const;
 
 	bool support_prerotate = false;
 	VkSurfaceTransformFlagBitsKHR swapchain_current_prerotate = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -348,26 +384,47 @@ private:
 	double smooth_frame_time = 0.0;
 	double smooth_elapsed_time = 0.0;
 
-	uint64_t present_id = 0;
+	uint64_t next_present_id = 1;
 	uint64_t present_last_id = 0;
 	unsigned present_frame_latency = 0;
+	bool supports_present_wait2 = false;
+
+	Semaphore low_latency_semaphore;
+	uint64_t low_latency_semaphore_value = 0;
+
+	bool next_present_is_dupe = false;
+	bool frame_dupe_aware = false;
+	bool current_frame_dupe_aware = false;
+	unsigned duplicated_frames = 0;
+	unsigned last_duplicated_frames = 0;
 
 	void tear_down_swapchain();
 	void drain_swapchain(bool in_tear_down);
 	void wait_swapchain_latency();
 
 	VkHdrMetadataEXT hdr_metadata = { VK_STRUCTURE_TYPE_HDR_METADATA_EXT };
+	bool valid_hdr_metadata = false;
 
-	struct DeferredDeletion
+	struct DeferredDeletionSwapchain
 	{
 		VkSwapchainKHR swapchain;
 		Fence fence;
 	};
-	Util::SmallVector<DeferredDeletion> deferred_swapchains;
+
+	struct DeferredDeletionSemaphore
+	{
+		Semaphore semaphore;
+		Fence fence;
+	};
+
+	Util::SmallVector<DeferredDeletionSwapchain> deferred_swapchains;
+	Util::SmallVector<DeferredDeletionSemaphore> deferred_semaphore;
 	Vulkan::Fence last_present_fence;
-	void nonblock_delete_swapchains();
+	void nonblock_delete_swapchain_resources();
 
 	VkSurfaceFormatKHR find_suitable_present_format(const std::vector<VkSurfaceFormatKHR> &formats, BackbufferFormat desired_format) const;
+
+	VkResult wait_for_present(uint64_t id, uint64_t timeout = UINT64_MAX);
 
 #ifdef HAVE_WSI_DXGI_INTEROP
 	std::unique_ptr<DXGIInteropSwapchain> dxgi;
